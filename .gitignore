@@ -4,11 +4,14 @@ venv/
 env/
 data/
 logs/
+runs/
 *.pth
 *.pt
 *.ckpt
 *.npz
 *.npy
+*.nc
+*.nc4
 
 文献/
 # ===== Mac OS =====
