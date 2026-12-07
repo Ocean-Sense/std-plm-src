@@ -1,0 +1,268 @@
+"""Compare two postprocessors on the same frozen joint-attention forecast and ocean windows."""
+
+import argparse
+from collections import defaultdict
+import json
+import math
+from pathlib import Path
+import random
+from time import monotonic
+from uuid import uuid4
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, RandomSampler
+
+from model.ocean_correctors import PartitionedAttention, PnPOceanCorrector, WindResponseCorrector
+from utils.ocean_experiment import add_forecast_metrics, save_checkpoint, validation_score, write_json
+from utils.ocean_forecast_windows import ForecastWindows
+
+
+class ComparisonWindows(ForecastWindows):
+    def __init__(self, training, partitions, split, meta, cache_dir=None, limit=None):
+        super().__init__(str(training / "data_grid.npy"), training / "indices.npz", split,
+                         sample_len=meta["sample_len"], predict_len=meta["predict_len"],
+                         forecast_offsets=meta["forecast_offsets"], zero_is_missing=meta["zero_is_missing"])
+        self.grid = self.data.shape[1:3]
+        self.partitions = np.load(partitions, mmap_mode="r")
+        if self.partitions.shape != (*self.data.shape[:-1], 3, 3) or len(self) != meta[f"{split}_samples"]:
+            raise ValueError(f"Misaligned {split} ocean and partition data.")
+        if limit:
+            self.indices = self.indices[:limit]
+        self.cached = None
+        if cache_dir is not None:
+            self.cached = np.load(cache_dir / f"{split}.npy", mmap_mode="r")
+            if self.cached.shape != (len(self), self.predict_len, 8, *self.grid):
+                raise ValueError(f"Incorrect frozen forecast shape for {split}.")
+            np.testing.assert_array_equal(self.indices, np.load(cache_dir / f"{split}-indices.npy"))
+
+    def __getitem__(self, index):
+        start = self.indices[index]
+        if self.cached is None:
+            history, target, _, observed, valid = super().__getitem__(index)
+            inputs = (history, observed, torch.from_numpy(self.partitions[start + self.history]))
+            target = target.reshape(self.predict_len, *self.grid, 8)
+            valid = valid[-self.predict_len:].reshape_as(target)
+        else:
+            raw = torch.from_numpy(self.cached[index].copy())
+            latest = torch.from_numpy(self.partitions[start + self.history[-1]].copy())
+            inputs = (raw, latest)
+            target = torch.from_numpy(self.data[start + self.forecast]).float()
+            valid = target.isfinite() & self.ocean_mask.view(*self.grid, 1)
+            if self.zero_is_missing:
+                valid &= target != 0
+            target = target.masked_fill(~valid, 0)
+        return inputs, target.movedim(-1, 1), valid.movedim(-1, 1)
+
+
+def modality_loss(pred, target, valid):
+    axes = (0, 1, 3, 4)
+    count = valid.sum(axes)
+    mae = (pred - target).abs().masked_fill(~valid, 0).sum(axes) / count.clamp_min(1)
+    active = count > 0
+    errors, groups = [], []
+    for field in (slice(0, 2), slice(2, 6), slice(6, 8)):
+        errors.append(mae[field].sum() / active[field].sum().clamp_min(1))
+        groups.append(active[field].any())
+    return torch.stack(errors).sum() / torch.stack(groups).sum().clamp_min(1)
+
+
+def forward(model, inputs, device):
+    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        return model(*(x.to(device, non_blocking=True) for x in inputs)).float()
+
+
+@torch.inference_mode()
+def evaluate(model, loader, device, mean, std, area, cache=None):
+    model.eval()
+    leads = loader.dataset.predict_len
+    totals = defaultdict(lambda: torch.zeros(2, leads, device=device, dtype=torch.float64))
+
+    def add(name, error, valid):
+        weight = valid * area
+        totals[name][0] += (error * weight).sum((0, 2, 3), dtype=torch.float64)
+        totals[name][1] += weight.sum((0, 2, 3), dtype=torch.float64)
+
+    offset = 0
+    for inputs, target, valid in loader:
+        pred = forward(model, inputs, device)
+        if cache is not None:
+            cache[offset:offset + len(pred)] = pred.cpu().numpy()
+        offset += len(pred)
+        add_forecast_metrics(pred.movedim(2, -1), target.to(device).movedim(2, -1),
+                             valid.to(device).movedim(2, -1), mean, std, add)
+    if offset != len(loader.dataset):
+        raise RuntimeError("Evaluation did not cover every window.")
+    report = {}
+    for name, (error, count) in totals.items():
+        values = error / count.clamp_min(1)
+        if name.endswith("rmse"):
+            values = values.sqrt()
+        if not values.isfinite().all() or (name != "high_sea_rmse" and (count == 0).any()):
+            raise RuntimeError(f"Invalid {name} on the evaluation grid.")
+        report[name] = [v if n else None for v, n in zip(values.tolist(), count.tolist())]
+    return report
+
+
+def run(args):
+    meta = json.loads((args.training / "meta.json").read_text())
+    offsets = meta["forecast_offsets"]
+    if (meta["time_step"], meta["sample_len"], offsets, meta["n_features"]) != ("3h", 25, list(range(1, 9)), 8):
+        raise ValueError("Expected the 25-frame, eight-field, three-hourly joint ocean experiment.")
+    leads = [3 * n for n in offsets]
+    splits = ("train", "val", "test")
+    device = torch.device(args.device)
+    torch.manual_seed(args.seed)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    ocean = np.load(args.training / "ocean_mask_2d.npy").astype(bool)
+    coords = np.load(args.training / "coords.npy").reshape(*ocean.shape, 2)
+    norms = [np.load(args.training / name).ravel() for name in ("norm_mean.npy", "norm_std.npy")]
+    mean, std = [torch.as_tensor(v, device=device) for v in norms]
+    area = torch.as_tensor(np.cos(np.deg2rad(coords[..., 0])), dtype=torch.float32, device=device)
+    common = dict(training=str(args.training.resolve()), partitions=str(args.partitions.resolve()),
+                  seed=args.seed, epochs=args.epochs, lr=args.lr, limit=args.limit, leads_hours=leads,
+                  windows={s: min(args.limit or meta[f"{s}_samples"], meta[f"{s}_samples"]) for s in splits})
+    cache_dir = args.output / "cache"
+    attention_dir = args.output / "attention"
+    is_corrector = args.stage in ("response", "pnp")
+    if args.stage == "pnp" and args.pnp_source is None:
+        raise ValueError("Supply --pnp-source pointing to the authors' PnP-Corrector checkout.")
+    if args.stage == "response":
+        model = WindResponseCorrector(ocean, len(leads))
+    elif args.stage == "pnp":
+        model = PnPOceanCorrector(args.pnp_source, ocean, (float(coords[0, 0, 0]), float(coords[-1, 0, 0])))
+    else:
+        model = PartitionedAttention(ocean, norms, meta["sample_len"], len(leads))
+    model.to(device)
+    source = None
+    if args.stage != "attention":
+        cfg = json.loads((attention_dir / "config.json").read_text())
+        if any(cfg[k] != v for k, v in common.items()):
+            raise ValueError("The frozen backbone was trained with a different configuration.")
+        result = json.loads((attention_dir / "test_metrics.json").read_text())
+        source = dict(run_id=cfg["run_id"], epoch=result["epoch"])
+        if is_corrector and json.loads((cache_dir / "source.json").read_text()) != source:
+            raise ValueError("The cached forecasts do not belong to this backbone.")
+
+    order = torch.Generator()
+
+    def loader(split, shuffle=False):
+        ds = ComparisonWindows(args.training, args.partitions, split, meta,
+                               cache_dir if is_corrector else None, args.limit)
+        sampler = RandomSampler(ds, generator=order) if shuffle else None
+        return DataLoader(ds, batch_size=1, sampler=sampler, num_workers=args.workers,
+                          persistent_workers=args.workers > 0, pin_memory=device.type == "cuda")
+
+    if args.stage == "cache":
+        save_path = cache_dir / "source.json"
+        if save_path.exists():
+            if json.loads(save_path.read_text()) != source:
+                raise ValueError("The existing cache belongs to another backbone.")
+            return
+        state = torch.load(attention_dir / "best.pth", map_location="cpu", weights_only=True)
+        if state["run_id"] != source["run_id"] or state["epoch"] != source["epoch"]:
+            raise ValueError("Wrong backbone checkpoint for cache generation.")
+        model.load_state_dict(state["model"])
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        for split in splits:
+            windows = loader(split)
+            pending = cache_dir / f"{split}.partial.npy"
+            cached = np.lib.format.open_memmap(pending, mode="w+", dtype=np.float32,
+                                               shape=(len(windows.dataset), len(leads), 8, *ocean.shape))
+            report = evaluate(model, windows, device, mean, std, area, cache=cached)
+            if split == "test":
+                for metric in ("flow_vrmse", "wind_vrmse", "wave_height_rmse", "wave_period_rmse", "wave_direction_mae"):
+                    np.testing.assert_allclose(report[metric], result[metric], rtol=1e-5, atol=1e-6)
+            cached.flush()
+            del cached
+            pending.replace(cache_dir / f"{split}.npy")
+            np.save(cache_dir / f"{split}-indices.npy", windows.dataset.indices)
+            print(f"Cached {len(windows.dataset)} {split} windows from best epoch {source['epoch']}", flush=True)
+        write_json(save_path, source)
+        return
+
+    dest = args.output / args.stage
+    dest.mkdir(parents=True, exist_ok=True)
+    cfg_path = dest / "config.json"
+    config = dict(**common, stage=args.stage, backbone=source, score_hours=[9, 18],
+                  parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
+    if args.stage == "pnp":
+        config["pnp_source"] = str(args.pnp_source.resolve())
+    if cfg_path.is_file():
+        saved = json.loads(cfg_path.read_text())
+        if any(saved[k] != v for k, v in config.items()):
+            raise ValueError(f"Experiment configuration differs from {cfg_path}.")
+        run_id = saved["run_id"]
+    else:
+        run_id = uuid4().hex
+        write_json(cfg_path, dict(**config, run_id=run_id))
+    if (dest / "test_metrics.json").is_file():
+        return
+
+    train = loader("train", shuffle=True)
+    val = loader("val")
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.001)
+    history, best = [], None
+    if (dest / "last.pth").is_file():
+        state = torch.load(dest / "last.pth", map_location="cpu", weights_only=True)
+        if state["run_id"] != run_id:
+            raise ValueError("Resume checkpoint belongs to another run.")
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        history, best = state["history"], state["best"]
+    print(f"{args.stage} on {device}, seed {args.seed}, {len(train.dataset)} train and {len(val.dataset)} validation windows", flush=True)
+    for epoch in range(len(history) + 1, args.epochs + 1):
+        started = monotonic()
+        model.train()
+        order.manual_seed(args.seed + epoch)
+        total = torch.zeros((), device=device)
+        for step, (inputs, target, valid) in enumerate(train, 1):
+            optimizer.zero_grad(set_to_none=True)
+            pred = forward(model, inputs, device)
+            loss = modality_loss(pred, target.to(device), valid.to(device))
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=True)
+            optimizer.step()
+            total += loss.detach()
+            if (epoch == 1 and step in (1, 10, 30)) or step % 200 == 0:
+                print(f"{args.stage} epoch {epoch} step {step}/{len(train)}, loss {float(loss):.5f}, "
+                      f"elapsed {monotonic()-started:.1f}s", flush=True)
+        report = evaluate(model, val, device, mean, std, area)
+        score = float(validation_score(report, norms[1], [leads.index(h) for h in (9, 18)]))
+        if not math.isfinite(score):
+            raise RuntimeError("Nonfinite validation score.")
+        history.append(dict(epoch=epoch, score=score, loss=float(total / len(train)),
+                            elapsed_s=monotonic() - started, **report))
+        if best is None or score < best["score"]:
+            best = dict(run_id=run_id, epoch=epoch, score=score,
+                        model={n: p.detach().cpu().clone() for n, p in model.state_dict().items()})
+        save_checkpoint(dest / "last.pth", dict(run_id=run_id, model=model.state_dict(),
+                                                optimizer=optimizer.state_dict(), history=history, best=best))
+        write_json(dest / "training_history.json", history)
+        print(f"{args.stage} epoch {epoch}, score {score:.6f}, elapsed {history[-1]['elapsed_s']:.1f}s", flush=True)
+    save_checkpoint(dest / "best.pth", best)
+    model.load_state_dict(best["model"])
+    test = loader("test")
+    report = evaluate(model, test, device, mean, std, area)
+    write_json(dest / "test_metrics.json", dict(stage=args.stage, epoch=best["epoch"], backbone=source,
+                                                test_windows=len(test.dataset), leads_hours=leads, **report))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("attention", "cache", "response", "pnp"))
+    for name in ("training", "partitions", "output"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--pnp-source", type=Path)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--limit", type=int, help="Use the first windows of each split for a separate smoke run.")
+    args = parser.parse_args()
+    if args.epochs < 1 or args.lr <= 0 or args.workers < 0 or (args.limit is not None and args.limit < 1):
+        parser.error("Invalid training budget or loader configuration.")
+    run(args)
