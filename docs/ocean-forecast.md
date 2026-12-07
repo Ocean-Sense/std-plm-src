@@ -1,0 +1,61 @@
+# 联合预报对照实验
+
+## 数据
+
+训练命令读取以下两套数据的本机或服务器路径。
+
+| 数据 | 内容 |
+| --- | --- |
+| 八通道历史场 | 西北太平洋 0.25° 网格、三小时间隔，通道依次为表层流东向和北向分量、有效波高、浪向正弦和余弦、平均浪周期 VTM02、风东向和北向分量 |
+| 分区浪历史 | 风浪、第一涌浪、第二涌浪，每组包含有效波高 VHM0、平均浪周期 VTM01 和浪向 VMDR |
+
+`TRAINING` 指向已处理的训练目录，其中包含 `data_grid.npy`、`timestamps.npy`、`coords.npy`、`ocean_mask_2d.npy`、`norm_mean.npy`、`norm_std.npy`、`indices.npz` 和 `meta.json`。主数组维序为 `(时间, 纬度, 经度, 8)`。正式数据为 200×316，划分文件内的训练、验证、测试窗口数分别为 1,112、364、363。
+
+`PARTITIONS` 指向 `partitions.npy`，维序为 `(时间, 纬度, 经度, 3 个分区, 3 个变量)`，保留 NetCDF 的整数编码。时间、网格和经纬度顺序需与八通道数据一致。
+
+- 用 [训练切分脚本](../scripts/prepare_modelscope_ocean.py) 可从现成的三小时网格目录生成训练目录，传入 `--history 25 --leads 1 2 3 4 5 6 7 8 --issue-stride 3`。
+- 如果手头是已有 `manifest.json` 的分区浪 NetCDF 目录，用 `python -m scripts.prepare_wave_partition_training partitions "$TRAINING" "$PARTITION_NETCDF" "$PARTITIONS"` 生成对齐文件。
+
+正式实验使用过去 72 小时的 25 帧，一次预报未来 3、6、9、12、15、18、21、24 小时。每 9 小时起报一次，沿用已有窗口索引和训练集归一化参数。
+
+## 运行三组对照
+
+`PNP_SOURCE` 指向单独下载的 [PnP-Corrector 作者仓库](https://github.com/Alexander-wu/PnP-Corrector)。正式对照使用提交 `70e63ba20a6a9d19addb792de73d7cccb9975e98` 中的 `correction_agent_more_spheres/networks/DSLCast_coupler.py`。修正器权重在本项目数据上训练。
+
+在仓库根目录设置已有数据、上游代码目录和新运行目录。以下变量中的路径按本机实际情况填写。
+
+```bash
+TRAINING=/path/to/aligned-training
+PARTITIONS=/path/to/partitions.npy
+PNP_SOURCE=/path/to/PnP-Corrector
+OUT="$PWD/runs/ocean-corrector-comparison"
+```
+
+可以先用 CPU 跑小样本，按 `attention → cache → response → pnp` 的顺序检查完整流程。
+
+```bash
+for stage in attention cache response pnp; do
+  python -m scripts.train_ocean_correctors "$stage" "$TRAINING" "$PARTITIONS" \
+    "$OUT-smoke" --pnp-source "$PNP_SOURCE" --device cpu --epochs 1 --limit 2 --workers 0 || break
+done
+```
+
+正式实验在 Linux 上用 GPU 运行，先设置 `GPU_RESPONSE` 和 `GPU_PNP` 为获准使用的设备编号。两项传同一编号时顺序运行，传不同编号时两个修正器分别等各自的卡空闲再运行。
+
+```bash
+bash scripts/run_ocean_corrector_comparison.sh "$(command -v python)" \
+  "$TRAINING" "$PARTITIONS" "$PNP_SOURCE" "$OUT" "$GPU_RESPONSE" "$GPU_PNP" \
+  --seed 42 --epochs 40 --workers 2
+```
+
+主干完成后，脚本用验证集最佳权重生成三个划分的预报缓存。两个修正器读取相同缓存，训练和测试目录分别为 `attention/`、`response/` 和 `pnp/`。单组结果写入 `test_metrics.json`，最佳和最新训练权重分别为 `best.pth` 和 `last.pth`。以相同参数重启可从已保存的轮次继续。
+
+## 正式对照结果
+
+每格为 9 小时 / 18 小时。三组都使用上述数据，修正器共用同一份冻结的主干权重。结果来自单个种子，以海洋有效格点按纬度面积加权。
+
+| 模型 | 波高 RMSE（m） | 浪向 MAE（°） | 浪周期 RMSE（s） | 风矢量 RMSE（m/s） | 流矢量 RMSE（m/s） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原联合 attention | 0.270 / 0.440 | 8.53 / 15.98 | 0.5115 / 0.7449 | 3.100 / 4.334 | 0.08040 / 0.12095 |
+| attention＋改进修正器 | 0.226 / 0.358 | 7.92 / 14.26 | 0.4732 / 0.6791 | 2.772 / 3.944 | **0.07849** / 0.11783 |
+| attention＋DSLCast（PnP） | **0.223 / 0.343** | **7.82 / 13.74** | **0.4730 / 0.6597** | **2.684 / 3.603** | 0.07922 / **0.11750** |
