@@ -18,11 +18,10 @@
 | [scripts/train_ocean_correctors.py](scripts/train_ocean_correctors.py) | 分阶段训练、缓存和评估 |
 | [scripts/run_ocean_corrector_comparison.sh](scripts/run_ocean_corrector_comparison.sh) | 在 Linux GPU 服务器上依次运行三组实验 |
 | [docs/ocean-forecast.md](docs/ocean-forecast.md) | 数据目录、运行命令和正式对照指标 |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | 分支、评审和实验记录约定 |
 
 ## 本地检查
 
-使用团队已有的 Python 环境。联合预报入口依赖 NumPy、pandas 和 PyTorch。以下 CPU 测试使用合成数据。
+联合预报入口依赖 NumPy、pandas 和 PyTorch。以下 CPU 测试使用合成数据。
 
 ```bash
 python -m unittest discover -s tests -v

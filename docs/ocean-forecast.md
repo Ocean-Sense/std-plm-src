@@ -2,7 +2,7 @@
 
 ## 数据
 
-使用团队已有的两套数据，并在命令中传入本机或服务器路径。
+训练命令读取以下两套数据的本机或服务器路径。
 
 | 数据 | 内容 |
 | --- | --- |
@@ -11,9 +11,9 @@
 
 `TRAINING` 指向已处理的训练目录，其中包含 `data_grid.npy`、`timestamps.npy`、`coords.npy`、`ocean_mask_2d.npy`、`norm_mean.npy`、`norm_std.npy`、`indices.npz` 和 `meta.json`。主数组维序为 `(时间, 纬度, 经度, 8)`。正式数据为 200×316，划分文件内的训练、验证、测试窗口数分别为 1,112、364、363。
 
-`PARTITIONS` 指向团队已有的 `partitions.npy`，维序为 `(时间, 纬度, 经度, 3 个分区, 3 个变量)`，保留 NetCDF 的整数编码。时间、网格和经纬度顺序需与八通道数据一致：
+`PARTITIONS` 指向 `partitions.npy`，维序为 `(时间, 纬度, 经度, 3 个分区, 3 个变量)`，保留 NetCDF 的整数编码。时间、网格和经纬度顺序需与八通道数据一致。
 
-- 如果手头是团队发布的三小时网格目录，用 [训练切分脚本](../scripts/prepare_modelscope_ocean.py) 生成训练目录，传入 `--history 25 --leads 1 2 3 4 5 6 7 8 --issue-stride 3`。
+- 用 [训练切分脚本](../scripts/prepare_modelscope_ocean.py) 可从现成的三小时网格目录生成训练目录，传入 `--history 25 --leads 1 2 3 4 5 6 7 8 --issue-stride 3`。
 - 如果手头是已有 `manifest.json` 的分区浪 NetCDF 目录，用 `python -m scripts.prepare_wave_partition_training partitions "$TRAINING" "$PARTITION_NETCDF" "$PARTITIONS"` 生成对齐文件。
 
 正式实验使用过去 72 小时的 25 帧，一次预报未来 3、6、9、12、15、18、21、24 小时。每 9 小时起报一次，沿用已有窗口索引和训练集归一化参数。
