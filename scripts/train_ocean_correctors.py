@@ -14,13 +14,14 @@ import torch
 from torch.utils.data import DataLoader, RandomSampler
 
 from model.ocean_correctors import PartitionedAttention, PnPOceanCorrector, WindResponseCorrector
+from model.coupled_ocean_graph import CoupledOceanGraph
 from model.partition_wave_recurrence import PartitionWaveRecurrence
 from utils.ocean_experiment import add_forecast_metrics, save_checkpoint, validation_score, write_json
 from utils.ocean_forecast_windows import ForecastWindows
 
 
 class ComparisonWindows(ForecastWindows):
-    def __init__(self, training, partitions, split, meta, cache_dir=None, limit=None):
+    def __init__(self, training, partitions, split, meta, cache_dir=None, limit=None, partition_targets=False):
         super().__init__(str(training / "data_grid.npy"), training / "indices.npz", split,
                          sample_len=meta["sample_len"], predict_len=meta["predict_len"],
                          forecast_offsets=meta["forecast_offsets"], zero_is_missing=meta["zero_is_missing"])
@@ -31,6 +32,7 @@ class ComparisonWindows(ForecastWindows):
         if limit:
             self.indices = self.indices[:limit]
         self.cached = None
+        self.partition_targets = partition_targets
         if cache_dir is not None:
             self.cached = np.load(cache_dir / f"{split}.npy", mmap_mode="r")
             if self.cached.shape != (len(self), self.predict_len, 8, *self.grid):
@@ -53,7 +55,10 @@ class ComparisonWindows(ForecastWindows):
             if self.zero_is_missing:
                 valid &= target != 0
             target = target.masked_fill(~valid, 0)
-        return inputs, target.movedim(-1, 1), valid.movedim(-1, 1)
+        sample = (inputs, target.movedim(-1, 1), valid.movedim(-1, 1))
+        if self.partition_targets:
+            return (*sample, torch.from_numpy(self.partitions[start + self.forecast]))
+        return sample
 
 
 def modality_loss(pred, target, valid):
@@ -128,10 +133,13 @@ def run(args):
     attention_dir = args.output / "attention"
     is_response = args.stage in ("response", "response-current-lead")
     is_recurrence = args.stage in ("wave-upstream", "wave-in-place")
+    is_graph = args.stage == "coupled-graph"
     is_corrector = is_response or is_recurrence or args.stage == "pnp"
     if args.stage == "pnp" and args.pnp_source is None:
         raise ValueError("Supply --pnp-source pointing to the authors' PnP-Corrector checkout.")
-    if is_response:
+    if is_graph:
+        model = CoupledOceanGraph(ocean, coords, norms, len(leads))
+    elif is_response:
         model = WindResponseCorrector(ocean, len(leads), current_lead_only=args.stage == "response-current-lead")
     elif is_recurrence:
         response = WindResponseCorrector(ocean, len(leads))
@@ -142,7 +150,7 @@ def run(args):
         model = PartitionedAttention(ocean, norms, meta["sample_len"], len(leads))
     model.to(device)
     source = None
-    if args.stage != "attention":
+    if is_corrector or args.stage == "cache":
         cfg = json.loads((attention_dir / "config.json").read_text())
         if any(cfg[k] != v for k, v in common.items()):
             raise ValueError("The frozen backbone was trained with a different configuration.")
@@ -166,7 +174,8 @@ def run(args):
 
     def loader(split, shuffle=False):
         ds = ComparisonWindows(args.training, args.partitions, split, meta,
-                               cache_dir if is_corrector else None, args.limit)
+                               cache_dir if is_corrector else None, args.limit,
+                               partition_targets=is_graph and split == "train")
         sampler = RandomSampler(ds, generator=order) if shuffle else None
         return DataLoader(ds, batch_size=1, sampler=sampler, num_workers=args.workers,
                           persistent_workers=args.workers > 0, pin_memory=device.type == "cuda")
@@ -208,6 +217,8 @@ def run(args):
         config["pnp_source"] = str(args.pnp_source.resolve())
     if is_recurrence:
         config["frozen_response"] = frozen_response
+    if is_graph:
+        config.update(node_patch=model.patch, partition_loss_weight=0.1, historical_loss_weight=0.05)
     if cfg_path.is_file():
         saved = json.loads(cfg_path.read_text())
         if any(saved[k] != v for k, v in config.items()):
@@ -237,10 +248,19 @@ def run(args):
         model.train()
         order.manual_seed(args.seed + epoch)
         total = torch.zeros((), device=device)
-        for step, (inputs, target, valid) in enumerate(train, 1):
+        for step, (inputs, target, valid, *labels) in enumerate(train, 1):
             optimizer.zero_grad(set_to_none=True)
-            pred = forward(model, inputs, device)
+            if is_graph:
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    pred, waves, history_loss = model(*(x.to(device, non_blocking=True) for x in inputs),
+                                                      train_aux=True)
+                partition_loss = model.partition_loss(waves, labels[0].to(device, non_blocking=True))
+                auxiliary = 0.1 * partition_loss / std[2] + 0.05 * history_loss
+            else:
+                pred = forward(model, inputs, device)
             loss = modality_loss(pred, target.to(device), valid.to(device))
+            if is_graph:
+                loss = loss + auxiliary
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=True)
             optimizer.step()
@@ -272,7 +292,7 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("attention", "cache", "response", "response-current-lead",
-                                          "pnp", "wave-upstream", "wave-in-place"))
+                                          "pnp", "wave-upstream", "wave-in-place", "coupled-graph"))
     for name in ("training", "partitions", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--pnp-source", type=Path)
