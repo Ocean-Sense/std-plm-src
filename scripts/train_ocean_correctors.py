@@ -125,11 +125,12 @@ def run(args):
                   windows={s: min(args.limit or meta[f"{s}_samples"], meta[f"{s}_samples"]) for s in splits})
     cache_dir = args.output / "cache"
     attention_dir = args.output / "attention"
-    is_corrector = args.stage in ("response", "pnp")
+    is_response = args.stage in ("response", "response-current-lead")
+    is_corrector = is_response or args.stage == "pnp"
     if args.stage == "pnp" and args.pnp_source is None:
         raise ValueError("Supply --pnp-source pointing to the authors' PnP-Corrector checkout.")
-    if args.stage == "response":
-        model = WindResponseCorrector(ocean, len(leads))
+    if is_response:
+        model = WindResponseCorrector(ocean, len(leads), current_lead_only=args.stage == "response-current-lead")
     elif args.stage == "pnp":
         model = PnPOceanCorrector(args.pnp_source, ocean, (float(coords[0, 0, 0]), float(coords[-1, 0, 0])))
     else:
@@ -252,7 +253,7 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("attention", "cache", "response", "pnp"))
+    parser.add_argument("stage", choices=("attention", "cache", "response", "response-current-lead", "pnp"))
     for name in ("training", "partitions", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--pnp-source", type=Path)

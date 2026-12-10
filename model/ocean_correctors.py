@@ -46,10 +46,11 @@ def corrector_inputs(forecast, latest_partitions, ocean):
 class WindResponseCorrector(nn.Module):
     """Route signed wind corrections over earlier forecast leads to wave and current readouts."""
 
-    def __init__(self, ocean, leads, width=48, response_width=16, patch=4):
+    def __init__(self, ocean, leads, width=48, response_width=16, patch=4, *, current_lead_only=False):
         super().__init__()
         self.patch = patch
         self.response_width = response_width
+        self.current_lead_only = current_lead_only
         self.register_buffer("ocean", torch.as_tensor(ocean, dtype=torch.bool), persistent=False)
         self.embed = nn.Conv2d(12, width, patch, stride=patch)
         self.lead = nn.Parameter(torch.zeros(leads, width, 1, 1))
@@ -88,7 +89,10 @@ class WindResponseCorrector(nn.Module):
         query = tokens(self.query(features), 2)
         key = tokens(self.key(features), 1).expand(-1, 2, -1, -1)
         value = tokens(self.wind_value(F.pixel_unshuffle(wind, self.patch)), 1).expand_as(key)
-        flow, wave = F.scaled_dot_product_attention(query, key, value, is_causal=True).unbind(1)
+        lead_mask = torch.eye(leads, device=query.device, dtype=torch.bool) if self.current_lead_only else None
+        flow, wave = F.scaled_dot_product_attention(
+            query, key, value, attn_mask=lead_mask, is_causal=not self.current_lead_only
+        ).unbind(1)
         response = torch.cat((self.flow_response(grid(flow)), self.wave_response(grid(wave))), dim=1)
         sea = F.pixel_shuffle(self.ocean_residual(features) + response, self.patch)
         delta = torch.cat((sea, wind), dim=1)[..., :height, :width]
