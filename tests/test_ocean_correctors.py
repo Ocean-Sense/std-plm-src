@@ -28,9 +28,9 @@ class OceanCorrectorTest(unittest.TestCase):
         changed = packed.clone()
         changed[:, 4, 2, :, 0] *= 2
         a, b = upstream(forecast, packed), upstream(forecast, changed)
-        self.assertGreater((b - a)[0, 0, 2, 4, 3].item(), 0)
-        torch.testing.assert_close(local(forecast, packed)[:, :, 2, 4, 3],
-                                   local(forecast, changed)[:, :, 2, 4, 3])
+        self.assertGreater((b - a)[0, 0, 2, 4, 4].item(), 0)
+        torch.testing.assert_close(local(forecast, packed)[:, :, 2, 4, 4],
+                                   local(forecast, changed)[:, :, 2, 4, 4])
         fixed = response(forecast, packed)
         for values in (a, local(forecast, packed)):
             for channels in (slice(0, 2), slice(3, 8)):
