@@ -68,13 +68,20 @@ class WindResponseCorrector(nn.Module):
         self.wave_response = nn.Conv2d(response_width, 4 * patch**2, 1, bias=False)
 
     def forward(self, forecast, latest_partitions):
+        features, padding = self.encode(forecast, latest_partitions)
+        return self.correct(forecast, features, padding)
+
+    def encode(self, forecast, latest_partitions):
         batch, leads, _, height, width = forecast.shape
         inputs = corrector_inputs(forecast, latest_partitions, self.ocean)
         padding = (0, -width % self.patch, 0, -height % self.patch)
         features = self.embed(F.pad(inputs.flatten(0, 1), padding))
-        rows, cols = features.shape[-2:]
         features = (features.unflatten(0, (batch, leads)) + self.lead.to(features.dtype)).flatten(0, 1)
-        features = features + self.spatial(features)
+        return features + self.spatial(features), padding
+
+    def correct(self, forecast, features, padding):
+        batch, leads, _, height, width = forecast.shape
+        rows, cols = features.shape[-2:]
         wind = F.pixel_shuffle(self.wind(features), self.patch)
         wind = wind.masked_fill(~F.pad(self.ocean, padding), 0)
 

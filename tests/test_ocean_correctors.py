@@ -6,10 +6,39 @@ import numpy as np
 import torch
 
 from model.ocean_correctors import PartitionedAttention, WindResponseCorrector, corrector_inputs
+from model.partition_wave_recurrence import PartitionWaveRecurrence
 from scripts.train_ocean_correctors import ComparisonWindows
 
 
 class OceanCorrectorTest(unittest.TestCase):
+    def test_wave_budget_moves_upstream_energy_with_frozen_other_fields(self):
+        torch.manual_seed(42)
+        height, width = 9, 13
+        ocean = torch.ones(height, width, dtype=torch.bool)
+        coords = torch.cartesian_prod(torch.arange(height) / 4, 120 + torch.arange(width) / 4)
+        coords = coords.reshape(height, width, 2)
+        norms = torch.zeros(8), torch.ones(8)
+        response = WindResponseCorrector(ocean, 8)
+        upstream = PartitionWaveRecurrence(response, coords, norms, upstream=True)
+        local = PartitionWaveRecurrence(response, coords, norms, upstream=False)
+        local.load_state_dict(upstream.state_dict())
+        forecast = torch.ones(1, 8, 8, height, width)
+        packed = torch.tensor([[400, 7000, 9000], [200, 8000, 9000], [100, 9000, 9000]],
+                              dtype=torch.int16).expand(1, height, width, 3, 3).clone()
+        changed = packed.clone()
+        changed[:, 4, 2, :, 0] *= 2
+        a, b = upstream(forecast, packed), upstream(forecast, changed)
+        self.assertGreater((b - a)[0, 0, 2, 4, 3].item(), 0)
+        torch.testing.assert_close(local(forecast, packed)[:, :, 2, 4, 3],
+                                   local(forecast, changed)[:, :, 2, 4, 3])
+        fixed = response(forecast, packed)
+        for values in (a, local(forecast, packed)):
+            for channels in (slice(0, 2), slice(3, 8)):
+                torch.testing.assert_close(values[:, :, channels], fixed[:, :, channels], rtol=0, atol=0)
+        a[:, :, 2].mean().backward()
+        self.assertGreater(upstream.budget.weight.grad.abs().sum().item(), 0)
+        self.assertTrue(all(p.grad is None for p in response.parameters()))
+
     def test_signed_wind_response_uses_only_its_forecast_prefix(self):
         torch.manual_seed(11)
         ocean = torch.ones(9, 13, dtype=torch.bool)

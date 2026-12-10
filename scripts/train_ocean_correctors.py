@@ -14,6 +14,7 @@ import torch
 from torch.utils.data import DataLoader, RandomSampler
 
 from model.ocean_correctors import PartitionedAttention, PnPOceanCorrector, WindResponseCorrector
+from model.partition_wave_recurrence import PartitionWaveRecurrence
 from utils.ocean_experiment import add_forecast_metrics, save_checkpoint, validation_score, write_json
 from utils.ocean_forecast_windows import ForecastWindows
 
@@ -126,11 +127,15 @@ def run(args):
     cache_dir = args.output / "cache"
     attention_dir = args.output / "attention"
     is_response = args.stage in ("response", "response-current-lead")
-    is_corrector = is_response or args.stage == "pnp"
+    is_recurrence = args.stage in ("wave-upstream", "wave-in-place")
+    is_corrector = is_response or is_recurrence or args.stage == "pnp"
     if args.stage == "pnp" and args.pnp_source is None:
         raise ValueError("Supply --pnp-source pointing to the authors' PnP-Corrector checkout.")
     if is_response:
         model = WindResponseCorrector(ocean, len(leads), current_lead_only=args.stage == "response-current-lead")
+    elif is_recurrence:
+        response = WindResponseCorrector(ocean, len(leads))
+        model = PartitionWaveRecurrence(response, coords, norms, upstream=args.stage == "wave-upstream")
     elif args.stage == "pnp":
         model = PnPOceanCorrector(args.pnp_source, ocean, (float(coords[0, 0, 0]), float(coords[-1, 0, 0])))
     else:
@@ -145,6 +150,17 @@ def run(args):
         source = dict(run_id=cfg["run_id"], epoch=result["epoch"])
         if is_corrector and json.loads((cache_dir / "source.json").read_text()) != source:
             raise ValueError("The cached forecasts do not belong to this backbone.")
+    if is_recurrence:
+        response_dir = args.output / "response"
+        response_config = json.loads((response_dir / "config.json").read_text())
+        response_report = json.loads((response_dir / "test_metrics.json").read_text())
+        checkpoint = torch.load(response_dir / "best.pth", map_location="cpu", weights_only=True)
+        frozen_response = dict(run_id=response_config["run_id"], epoch=response_report["epoch"])
+        if (response_config["stage"] != "response" or response_config["backbone"] != source
+                or response_report["backbone"] != source
+                or any(checkpoint[k] != v for k, v in frozen_response.items())):
+            raise ValueError("The frozen wind response does not belong to this forecast cache.")
+        model.response.load_state_dict(checkpoint["model"])
 
     order = torch.Generator()
 
@@ -190,6 +206,8 @@ def run(args):
                   parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
     if args.stage == "pnp":
         config["pnp_source"] = str(args.pnp_source.resolve())
+    if is_recurrence:
+        config["frozen_response"] = frozen_response
     if cfg_path.is_file():
         saved = json.loads(cfg_path.read_text())
         if any(saved[k] != v for k, v in config.items()):
@@ -253,7 +271,8 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("attention", "cache", "response", "response-current-lead", "pnp"))
+    parser.add_argument("stage", choices=("attention", "cache", "response", "response-current-lead",
+                                          "pnp", "wave-upstream", "wave-in-place"))
     for name in ("training", "partitions", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--pnp-source", type=Path)
