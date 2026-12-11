@@ -6,6 +6,35 @@ from model.coupled_ocean_graph import CoupledOceanGraph
 
 
 class CoupledOceanGraphTest(unittest.TestCase):
+    def test_wave_state_matches_bulk_energy_and_preserves_physical_period(self):
+        height, longitude = 6, 6
+        ocean = torch.ones(height, longitude, dtype=torch.bool)
+        coords = torch.cartesian_prod(10 + torch.arange(height) / 4, 120 + torch.arange(longitude) / 4)
+        model = CoupledOceanGraph(ocean, coords.reshape(height, longitude, 2),
+                                  (torch.zeros(8), torch.ones(8)), 1)
+        data = torch.zeros(1, 1, height * longitude, 8)
+        data[..., 2] = 4
+        valid = torch.ones_like(data, dtype=torch.bool)
+        partitions = torch.tensor([[300, 700, 9000], [400, 800, -9000], [0, 0, -32767]], dtype=torch.int16)
+        partitions = partitions.expand(1, 1, height, longitude, 3, 3).clone()
+        partitions[:, :, :2, :2, :, :] = -32767
+
+        state, _, bulk, _ = model.history_states(data, valid, partitions)
+        wave = state[:, :, 2:]
+        torch.testing.assert_close(wave[:, :, :, :1].sum(2), bulk[:, :, :1])
+        torch.testing.assert_close(wave[0, 0, :, 0, 1, 1], torch.tensor([0.36, 0.64, 0.]))
+        torch.testing.assert_close(10 * wave[0, 0, :2, 1, 1, 1] / wave[0, 0, :2, 0, 1, 1],
+                                   torch.tensor([7., 8.]))
+        torch.testing.assert_close(wave[0, 0, :, 0, 0, 0], torch.tensor([1., 0., 0.]))
+        target = torch.zeros_like(wave)
+        target[:, :, :, 0] = torch.tensor([9., 16., 0.]).view(1, 1, 3, 1, 1) / 16
+        self.assertLess(model.partition_loss(target, partitions).item(), 0.002)
+
+        _, _, trace = model(data, valid, partitions, return_trace=True)
+        route, survival, sources = trace[0]
+        carried = model.transport(route, wave[:, 0, :, :1])
+        self.assertLess(((survival - 1) * carried + sum(sources)).abs().max().item(), 0.002)
+
     def test_budget_replays_and_gradients_reach_routes(self):
         torch.manual_seed(42)
         height, longitude = 15, 17
@@ -16,7 +45,7 @@ class CoupledOceanGraphTest(unittest.TestCase):
         model = CoupledOceanGraph(ocean, coords, (torch.zeros(8), torch.ones(8)), 3)
         data = torch.rand(1, 5, height * longitude, 8)
         valid = torch.ones_like(data, dtype=torch.bool)
-        partitions = torch.tensor([[400, 7000, 9000], [250, 8000, -9000], [110, 10000, 2000]],
+        partitions = torch.tensor([[400, 700, 9000], [250, 800, -9000], [110, 1000, 2000]],
                                   dtype=torch.int16)
         partitions = partitions.expand(1, 5, height, longitude, 3, 3).clone()
         partitions[:, :, 3:6, 3:6, 0, 0] = -32767

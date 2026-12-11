@@ -218,10 +218,11 @@ def run(args):
     if is_recurrence:
         config["frozen_response"] = frozen_response
     if is_graph:
-        config.update(node_patch=model.patch, partition_loss_weight=0.1, historical_loss_weight=0.05)
+        config.update(node_patch=model.patch, wave_state_version=2,
+                      partition_loss_weight=0.1, historical_loss_weight=0.05)
     if cfg_path.is_file():
         saved = json.loads(cfg_path.read_text())
-        if any(saved[k] != v for k, v in config.items()):
+        if any(k not in saved or saved[k] != v for k, v in config.items()):
             raise ValueError(f"Experiment configuration differs from {cfg_path}.")
         run_id = saved["run_id"]
     else:

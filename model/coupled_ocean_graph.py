@@ -67,7 +67,7 @@ class CoupledOceanGraph(nn.Module):
             nn.init.zeros_(head.bias)
         nn.init.zeros_(self.wave_update.weight)
         with torch.no_grad():
-            self.wave_update.bias.copy_(torch.tensor([4., -5., -5., -5., 0., 0., 1.]))
+            self.wave_update.bias.copy_(torch.tensor([7., -7., -7., -7., 0., 0., 1.]))
 
     def pool(self, values, valid):
         shape = values.shape
@@ -88,14 +88,19 @@ class CoupledOceanGraph(nn.Module):
         height, longitude = self.ocean.shape
         physical = history.reshape(batch, steps, height, longitude, 8).movedim(-1, 2) * self.std + self.mean
         observed = observed.reshape(batch, steps, height, longitude, 8).movedim(-1, 2) & self.ocean
-        fields, known = decode_partitions(partitions)
+        fields, known = decode_partitions(partitions, physical=True)
         fields, known = fields.permute(0, 1, 4, 5, 2, 3), known.permute(0, 1, 4, 5, 2, 3)
         waves = self.moments(fields[:, :, :, :1], fields[:, :, :, 1:2], fields[:, :, :, 2:4])
         waves, available = self.pool(waves, known & self.ocean)
         bulk = self.moments(physical[:, :, 2:3], physical[:, :, 5:6], physical[:, :, 3:5])
         bulk, bulk_valid = self.pool(bulk, observed[:, :, [2, 5, 3, 4]])
-        # Initialize from bulk waves where partition data are unavailable.
-        fallback = ~available[:, :, :, :1].any(dim=2) & bulk_valid[:, :, :1]
+        # Preserve each partition's period and bearing while closing the bulk energy budget.
+        partition_energy = waves[:, :, :, :1].sum(dim=2)
+        has_partitions = partition_energy > 0
+        scale = torch.where(bulk_valid[:, :, :1] & has_partitions,
+                            bulk[:, :, :1] / partition_energy.clamp_min(1e-8), 1.)
+        waves = waves * scale.unsqueeze(2)
+        fallback = ~has_partitions & bulk_valid[:, :, :1]
         waves = torch.cat((torch.where(fallback, bulk, waves[:, :, 0]).unsqueeze(2), waves[:, :, 1:]), dim=2)
         wind, wind_valid = self.pool(physical[:, :, 6:8] / 10, observed[:, :, 6:8])
         flow, flow_valid = self.pool(physical[:, :, :2], observed[:, :, :2])
@@ -258,7 +263,7 @@ class CoupledOceanGraph(nn.Module):
         return (main, waves, history_loss) if train_aux else main
 
     def partition_loss(self, pred, packed):
-        fields, known = decode_partitions(packed)
+        fields, known = decode_partitions(packed, physical=True)
         height = fields[..., 0].movedim(-1, 2).unsqueeze(3)
         available = known[..., 0].movedim(-1, 2).unsqueeze(3) & self.ocean
         energy, valid = self.pool(height.square() / 16, available)
