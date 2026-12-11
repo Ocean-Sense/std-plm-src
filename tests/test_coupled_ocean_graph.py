@@ -22,8 +22,8 @@ class CoupledOceanGraphTest(unittest.TestCase):
         state, _, bulk, _ = model.history_states(data, valid, partitions)
         wave = state[:, :, 2:]
         torch.testing.assert_close(wave[:, :, :, :1].sum(2), bulk[:, :, :1])
-        torch.testing.assert_close(wave[0, 0, :, 0, 1, 1], torch.tensor([0.36, 0.64, 0.]))
-        torch.testing.assert_close(10 * wave[0, 0, :2, 1, 1, 1] / wave[0, 0, :2, 0, 1, 1],
+        torch.testing.assert_close(wave[0, 0, :, 0, 3, 3], torch.tensor([0.36, 0.64, 0.]))
+        torch.testing.assert_close(10 * wave[0, 0, :2, 1, 3, 3] / wave[0, 0, :2, 0, 3, 3],
                                    torch.tensor([7., 8.]))
         torch.testing.assert_close(wave[0, 0, :, 0, 0, 0], torch.tensor([1., 0., 0.]))
         target = torch.zeros_like(wave)
@@ -34,6 +34,30 @@ class CoupledOceanGraphTest(unittest.TestCase):
         route, survival, sources = trace[0]
         carried = model.transport(route, wave[:, 0, :, :1])
         self.assertLess(((survival - 1) * carried + sum(sources)).abs().max().item(), 0.002)
+
+    def test_full_grid_keeps_current_and_bulk_wave_observations(self):
+        height, longitude = 12, 14
+        ocean = torch.ones(height, longitude, dtype=torch.bool)
+        coords = torch.cartesian_prod(10 + torch.arange(height) / 4, 120 + torch.arange(longitude) / 4)
+        model = CoupledOceanGraph(ocean, coords.reshape(height, longitude, 2),
+                                  (torch.zeros(8), torch.ones(8)), 2)
+        history = torch.zeros(1, 1, height, longitude, 8)
+        history[..., 2] = 2.
+        history[..., 4] = 1.
+        history[..., 5] = 5.7
+        history[..., ::2, 0] = 0.6
+        history[..., 1::2, 0] = -0.6
+        history = history.flatten(2, 3)
+        valid = torch.ones_like(history, dtype=torch.bool)
+        partitions = torch.tensor([[200, 950, 9000], [150, 1200, -9000], [50, 500, 0]],
+                                  dtype=torch.int16).expand(1, 1, height, longitude, 3, 3)
+        states, _, _, _ = model.history_states(history, valid, partitions)
+        torch.testing.assert_close(states[:, 0, 1, :2], history[:, 0, :, :2].reshape(
+            1, height, longitude, 2).movedim(-1, 1))
+        outputs = model(history, valid, partitions)
+        target = history.reshape(1, 1, height, longitude, 8).movedim(-1, 2).expand_as(outputs)
+        torch.testing.assert_close(outputs[:, :, 3:6], target[:, :, 3:6])
+        self.assertLess((outputs[:, 0, :2] - target[:, 0, :2]).abs().max().item(), 0.04)
 
     def test_budget_replays_and_gradients_reach_routes(self):
         torch.manual_seed(42)
@@ -63,6 +87,7 @@ class CoupledOceanGraphTest(unittest.TestCase):
         pred, waves, historical = model(data, valid, partitions, train_aux=True)
         loss = pred.abs().mean() + historical + model.partition_loss(waves, partitions[:, :3])
         loss.backward()
-        for head in (model.motion, model.query, model.key, model.wave_update, model.flow_update, model.wind_update):
+        for head in (model.motion, model.query, model.key, model.wave_update, model.flow_update,
+                     model.wind_update, model.bulk_update):
             self.assertTrue(torch.isfinite(head.weight.grad).all())
             self.assertGreater(head.weight.grad.abs().sum().item(), 0)
