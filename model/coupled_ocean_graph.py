@@ -161,9 +161,16 @@ class CoupledOceanGraph(nn.Module):
         sampled = sampled.reshape(batch * fields, channels, height, longitude, 6)
         return (sampled * route.weights.unsqueeze(1)).sum(-1).reshape_as(state)
 
+    def transport_history(self, state, features, valid):
+        route = self.make_route(state, features, state[:, 1, :2], valid=valid)
+        return self.transport(route, state)
+
+    def transport_waves(self, state, features, current):
+        route = self.make_route(state, features, current, slice(2, None))
+        return self.transport(route, state[:, 2:]), route
+
     def advance(self, state, features):
-        vectors_only, waves_only = slice(0, 2), slice(2, None)
-        route = self.make_route(state, features, state[:, 1, :2], vectors_only)
+        route = self.make_route(state, features, state[:, 1, :2], slice(0, 2))
         carried = self.transport(route, state[:, :2])
         wind = carried[:, 0, :2] + 0.15 * self.wind_update(features[:, 0]).float().tanh()
         relative = wind - state[:, 1, :2] / 10
@@ -173,13 +180,19 @@ class CoupledOceanGraph(nn.Module):
         flow = torch.lerp(state[:, 1, :2], carried[:, 1, :2], flow_mix.sigmoid())
         flow = flow + 0.15 * flow_delta.tanh()
 
-        # Re-evaluate the wave departure point after computing the coupled current.
-        route = self.make_route(state, features, (state[:, 1, :2] + flow) / 2, waves_only)
-        wave = self.transport(route, state[:, 2:])
-        relative = wind - flow / 10
+        # Use the mean current over the step to transport the wave state.
+        transported, route = self.transport_waves(state, features, (state[:, 1, :2] + flow) / 2)
+        wave, scale, sources = self.update_waves(state[:, 2:], transported, features[:, 2:], wind - flow / 10)
+        vectors = torch.stack((wind, flow), dim=1)
+        vectors = torch.cat((vectors, torch.zeros_like(vectors)), dim=2)
+        next_state = torch.cat((vectors, wave), dim=1) * self.wet
+        carried = torch.cat((carried, transported), dim=1)
+        return next_state, next_state - carried, (route, scale * self.wet, sources)
+
+    def update_waves(self, previous_wave, wave, features, relative):
         flow_input = relative.unsqueeze(1).expand(-1, 3, -1, -1, -1)
-        rates = self.wave_update(torch.cat((features[:, 2:], flow_input), dim=2).flatten(0, 1))
-        rates = rates.unflatten(0, (state.shape[0], 3)).float()
+        rates = self.wave_update(torch.cat((features, flow_input), dim=2).flatten(0, 1))
+        rates = rates.unflatten(0, (wave.shape[0], 3)).float()
         survival = rates[:, :, :1].sigmoid()
         direction = -F.normalize(wave[:, :, 2:4], dim=2, eps=1e-4)
         wind_direction = F.normalize(relative, dim=1, eps=1e-4).unsqueeze(1)
@@ -194,13 +207,7 @@ class CoupledOceanGraph(nn.Module):
         growth_moments = torch.cat((growth, growth * source_period, -growth * wind_direction), dim=2)
         local_energy = local + boundary
         local_moments = torch.cat((local_energy, local_energy * source_period, local_energy * local_direction), dim=2)
-        transported = wave
-        wave = survival * transported + growth_moments + local_moments
-        vectors = torch.stack((wind, flow), dim=1)
-        vectors = torch.cat((vectors, torch.zeros_like(vectors)), dim=2)
-        next_state = torch.cat((vectors, wave), dim=1) * self.wet
-        carried = torch.cat((carried, transported), dim=1)
-        return next_state, next_state - carried, (route, survival * self.wet, sources)
+        return survival * wave + growth_moments + local_moments, survival, sources
 
     def update_memory(self, features, old_features, state, residual, valid):
         inputs = torch.cat((features, state, residual, valid), dim=2).flatten(0, 1)
@@ -213,15 +220,22 @@ class CoupledOceanGraph(nn.Module):
         bearing = F.normalize(wave[:, 2:4], dim=1, eps=1e-4)
         return torch.cat((period, bearing), dim=1)
 
-    def advance_bulk(self, bulk_state, wave, previous_wave, features):
+    def bulk_update_context(self, bulk_state, wave, previous_wave, features):
         graph_delta = wave.sum(1) - previous_wave.sum(1)
-        context = torch.cat((features[:, 2:].mean(1), graph_delta, bulk_state), dim=1)
+        return torch.cat((features[:, 2:].mean(1), graph_delta, bulk_state), dim=1)
+
+    @staticmethod
+    def rotate_bearing(bearing, rotation):
+        sin, cos = bearing.chunk(2, dim=1)
+        return torch.cat((sin * rotation.cos() + cos * rotation.sin(),
+                          cos * rotation.cos() - sin * rotation.sin()), dim=1)
+
+    def advance_bulk(self, bulk_state, wave, previous_wave, features, *, wave_residual=None):
+        context = self.bulk_update_context(bulk_state, wave, previous_wave, features)
         period_delta, rotation = self.bulk_update(context).float().tanh().chunk(2, dim=1)
         period = (bulk_state[:, :1] + 0.1 * period_delta).clamp_min(0)
-        sin, cos = bulk_state[:, 1:].chunk(2, dim=1)
-        rotation = (math.pi / 6) * rotation
-        bearing = (sin * rotation.cos() + cos * rotation.sin(), cos * rotation.cos() - sin * rotation.sin())
-        return torch.cat((period, *bearing), dim=1) * self.wet
+        bearing = self.rotate_bearing(bulk_state[:, 1:], (math.pi / 6) * rotation)
+        return torch.cat((period, bearing), dim=1) * self.wet
 
     def decode(self, state, bulk_state):
         height_m = 4 * state[:, 2:, 0].sum(1, keepdim=True).clamp_min(1e-6).sqrt()
@@ -239,8 +253,8 @@ class CoupledOceanGraph(nn.Module):
                 historical_prediction, _, _ = self.advance(previous, features)
                 error = (historical_prediction - state).abs().masked_fill(~valid[:, step], 0)
                 history_loss = error.sum() / valid[:, step].sum().clamp_min(1)
-            route = self.make_route(previous, features, previous[:, 1, :2], valid=valid[:, step - 1, :, :1])
-            residual = (state - self.transport(route, previous)).masked_fill(~valid[:, step], 0)
+            carried = self.transport_history(previous, features, valid[:, step - 1, :, :1])
+            residual = (state - carried).masked_fill(~valid[:, step], 0)
             window = slice(max(0, step - 3), step + 1)
             encoded = self.encode_window(states[:, window], valid[:, window], bulk[:, step], bulk_valid[:, step])
             features = self.update_memory(encoded, features, state, residual, valid[:, step])
@@ -255,7 +269,8 @@ class CoupledOceanGraph(nn.Module):
         forecasts, moments, trace = [], [], []
         for _ in range(self.leads):
             next_state, residual, operators = self.advance(state, features)
-            bulk_state = self.advance_bulk(bulk_state, next_state[:, 2:], state[:, 2:], features)
+            bulk_state = self.advance_bulk(bulk_state, next_state[:, 2:], state[:, 2:], features,
+                                           wave_residual=residual[:, 2:])
             features = self.update_memory(features, features, next_state, residual, valid[:, -1])
             forecasts.append(self.decode(next_state, bulk_state))
             moments.append(next_state[:, 2:])
