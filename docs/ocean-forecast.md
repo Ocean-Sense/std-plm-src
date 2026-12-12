@@ -52,7 +52,7 @@ bash scripts/run_ocean_corrector_comparison.sh "$(command -v python)" \
 
 ## 全分辨率波浪图对照
 
-独立图模型在 200×316 原网格上递推八步，使用上述数据划分。各阶段共用宽度 24 的历史编码和风、流更新结构。用 `python -m scripts.train_ocean_correctors <阶段> "$TRAINING" "$PARTITIONS" "$OUT"` 选择阶段。每个阶段有独立的结果和检查点目录，训练入口默认种子为 42。
+独立图模型在 200×316 原网格上递推八步，使用上述数据划分。前四个阶段的隐藏宽度为 24，滚动历史版本为 48。用 `python -m scripts.train_ocean_correctors <阶段> "$TRAINING" "$PARTITIONS" "$OUT"` 选择阶段。每个阶段有独立的结果和检查点目录，训练入口默认种子为 42。
 
 | 阶段 | 波浪迁移 | 源汇 | 总浪向 |
 | --- | --- | --- | --- |
@@ -60,16 +60,27 @@ bash scripts/run_ocean_corrector_comparison.sh "$(command -v python)" \
 | `coupled-graph-source` | 上游采样 | 有界相对增长率、风浪生成与边界输入 | 独立旋转 |
 | `coupled-graph-transport` | 从出发格点分配能量 | 同上 | 独立旋转 |
 | `coupled-graph-direction` | 从出发格点分配能量 | 同上 | 迁移转角与源汇转角，附加圆周转角损失 |
+| `coupled-graph-history` | 在候选边上分别引入风和流的门控分数 | 同上 | 同上 |
 
 能量分配对每个出发格点归一化，同步分配分区能量、能量加权周期和浪向矢量矩。面积权重为纬度余弦，开放边界单独记流出份额。源汇读取迁移后的能量、净迁移量、周期和相对风况，每三小时的对数能量倍率限制在 ±0.25。风浪有局地种子项，涌浪在区域内衰减并可从开放边界带补入。
 
 总浪向从有效的起报观测出发，迁移和源汇引起的转角由各自的浪向一致性与可学习门控加权，残差转角限于每步 ±10°。完整模型以权重 0.1 加入转角损失，只使用两个端点方向都有效的连续帧。
 
+### 滚动历史版本
+
+`coupled-graph-history` 在观测和递推阶段共用四帧编码器，输入原值、前缀均值、原地差分及掩码。沿路径迁移后的残差与编码结果共同更新每个节点的记忆。预测帧按所在位置加入可学习标记，海流分支额外读取间隔 12、24、48 小时的值和有效性。局地卷积和膨胀卷积保留全分辨率，只有跨区域注意力使用 16×16 海域分块。
+
+训练时取末四对相邻历史观测，在合法候选边上比较波高、周期、浪向和按终点速度回推的距离。涌浪匹配允许换序。跳过弱浪、缺测和候选不足的格点，以匹配置信度加权 KL 散度，系数为 0.05。预报阶段只向窗口追加预测值。风浪与涌浪分别学习风和流对迁移边的门控，两组涌浪共享参数。
+
+主损失按格点面积加权，风和流使用归一化矢量误差，波高、周期和浪向按 0.6、0.2、0.2 加权。浪向用单位圆弦长，其余误差等权混合绝对项与平方项。参考波高至少 4 m 的格点在波高损失中权重乘以 1.5。选优仍沿用 9、18 小时验证评分。
+
+### 双卡训练
+
 双卡数据并行每卡每步读取一个完整窗口，有效批量为 2。验证集和测试集按窗口拆分，汇总加权误差后再计算指标，检查点由主进程写入。设置 `GPU_IDS` 为两张卡的编号或 CUDA UUID，并按可用显存指定每卡的 `PER_GPU_GIB`。
 
 ```bash
 CUDA_VISIBLE_DEVICES="$GPU_IDS" python -m torch.distributed.run --standalone --nproc-per-node=2 \
-  -m scripts.train_ocean_correctors coupled-graph-direction "$TRAINING" "$PARTITIONS" "$OUT" \
+  -m scripts.train_ocean_correctors coupled-graph-history "$TRAINING" "$PARTITIONS" "$OUT" \
   --checkpoint-steps --cuda-memory-gib "$PER_GPU_GIB"
 ```
 
