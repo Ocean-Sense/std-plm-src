@@ -12,12 +12,15 @@ from model.wave_energy_graph import WaveEnergyGraph
 
 class HistoryWaveGraph(WaveEnergyGraph):
     current_lags = (4, 8, 16)
+    window_frames = 4
     supervised_pairs = 4
 
     def __init__(self, ocean, coords, normalization, leads, width=48):
         super().__init__(ocean, coords, normalization, leads, width)
-        self.predicted = nn.Parameter(torch.randn(4, width, 1, 1) * 0.02)
-        self.lag_encoder = nn.Conv2d(4 * len(self.current_lags), width, 1, bias=False)
+        if self.window_frames:
+            self.predicted = nn.Parameter(torch.randn(self.window_frames, width, 1, 1) * 0.02)
+        if self.current_lags:
+            self.lag_encoder = nn.Conv2d(4 * len(self.current_lags), width, 1, bias=False)
         self.retention = nn.Conv2d(2 * width + 12, 1, 1)
         self.retention_bias = nn.Parameter(torch.ones(4, 1, 1, 1))
         self.regional = nn.Sequential(nn.Conv2d(width, width, 3, dilation=4, padding=4, groups=width),
@@ -60,6 +63,8 @@ class HistoryWaveGraph(WaveEnergyGraph):
         return F.interpolate(context, size=nodes.shape[-2:], mode="bilinear", align_corners=False)
 
     def lag_inputs(self, currents):
+        if not self.current_lags:
+            return None
         empty = torch.zeros_like(currents[-1])
         return torch.cat([currents[-1 - lag] if len(currents) > lag else empty
                           for lag in self.current_lags], 1)
@@ -70,9 +75,12 @@ class HistoryWaveGraph(WaveEnergyGraph):
             encoded = encoded + self.predicted[-predicted_count:].sum(0) * self.wet
         current = encoded[:, 1] + self.lag_encoder(lags) * self.wet
         encoded = torch.cat((encoded[:, :1], current[:, None], encoded[:, 2:]), 1)
+        return self.merge_features(old, encoded, frames[:, -1], residual, valid[:, -1])
+
+    def merge_features(self, old, encoded, state, residual, valid):
         local = encoded.flatten(0, 1)
         features = (local + self.regional(local) + self.patch_context(local)).unflatten(0, (-1, 5))
-        inputs = torch.cat((features, frames[:, -1], residual, valid[:, -1]), 2).flatten(0, 1)
+        inputs = torch.cat((features, state, residual, valid), 2).flatten(0, 1)
         proposal = self.memory(inputs).float().tanh().unflatten(0, (-1, 5))
         if old is None:
             return proposal * self.wet
@@ -124,7 +132,11 @@ class HistoryWaveGraph(WaveEnergyGraph):
         kl = (teacher * (teacher.clamp_min(1e-12).log() - student)).sum(-1)
         return (kl * confidence).sum() / confidence.sum().clamp_min(1)
 
-    def observe(self, features, frames, valid, bulk, bulk_valid, lags, supervise):
+    def ingest(self, features, frames, valid, bulk, bulk_valid, residual, lags, predicted_count, bank):
+        updated = self.assimilate(features, frames, valid, bulk, bulk_valid, residual, lags, predicted_count)
+        return updated, bank, None
+
+    def observe(self, features, frames, valid, bulk, bulk_valid, lags, supervise, bank):
         prev = frames[:, -2]
         flow = prev[:, 1, :2]
         vectors = self.make_route(prev, features, flow, slice(0, 2), valid=valid[:, -2, :, :1])
@@ -134,7 +146,8 @@ class HistoryWaveGraph(WaveEnergyGraph):
         loss = self.route_loss(frames, valid, candidates) if supervise else frames.new_zeros(())
         carried = torch.cat((self.transport(vectors, prev[:, :2]), self.transport(route, wave)), 1)
         residual = (frames[:, -1] - carried).masked_fill(~valid[:, -1], 0)
-        return self.assimilate(features, frames, valid, bulk, bulk_valid, residual, lags, 0), loss
+        update = self.ingest(features, frames, valid, bulk, bulk_valid, residual, lags, 0, bank)
+        return (*update, loss)
 
     def forward(self, history, observed, partitions, *, train_aux=False, return_trace=False, checkpoint_steps=False):
         def run(fn, *args):
@@ -143,28 +156,34 @@ class HistoryWaveGraph(WaveEnergyGraph):
             return fn(*args)
 
         states, valid, bulk, bulk_valid = self.history_states(history, observed, partitions)
-        currents = list(torch.cat((states[:, :, 1, :2], valid[:, :, 1, :2]), 2).unbind(1))
-        features = run(self.assimilate, None, states[:, :1], valid[:, :1], bulk[:, 0], bulk_valid[:, 0],
-                       torch.zeros_like(states[:, 0]), self.lag_inputs(currents[:1]), 0)
+        currents = []
+        if self.current_lags:
+            currents = list(torch.cat((states[:, :, 1, :2], valid[:, :, 1, :2]), 2).unbind(1))
+        features, bank, change = run(self.ingest, None, states[:, :1], valid[:, :1], bulk[:, 0],
+                                     bulk_valid[:, 0], torch.zeros_like(states[:, 0]),
+                                     self.lag_inputs(currents[:1]), 0, None)
         history_loss = route_loss = states.new_zeros(())
         steps = states.size(1)
+        # With a temporal bank each token is appended once. Only the latest pair
+        # is needed to compute the new token's difference and transport residual.
+        raw_frames = self.window_frames or 2
         for t in range(1, steps):
             if train_aux and t == steps - 1:
-                prediction, _, _ = run(self.advance, states[:, t - 1], features)
+                prediction, _, _ = run(self.advance, states[:, t - 1], features, change)
                 error = (prediction - states[:, t]).abs().masked_fill(~valid[:, t], 0)
                 history_loss = error.sum() / valid[:, t].sum().clamp_min(1)
-            window = slice(max(0, t - 3), t + 1)
-            features, loss = run(self.observe, features, states[:, window], valid[:, window],
-                                 bulk[:, t], bulk_valid[:, t], self.lag_inputs(currents[:t + 1]),
-                                 train_aux and t >= steps - self.supervised_pairs)
+            window = slice(max(0, t + 1 - raw_frames), t + 1)
+            features, bank, change, loss = run(
+                self.observe, features, states[:, window], valid[:, window], bulk[:, t], bulk_valid[:, t],
+                self.lag_inputs(currents[:t + 1]), train_aux and t >= steps - self.supervised_pairs, bank)
             route_loss = route_loss + loss
 
         state = states[:, -1]
         bulk_state = self.initial_bulk(state, bulk, bulk_valid)
-        frames, masks = states[:, -4:], valid[:, -4:]
+        frames, masks = states[:, -raw_frames:], valid[:, -raw_frames:]
         forecast, waves, trace = [], [], []
         for lead in range(1, self.leads + 1):
-            future, residual, operators = run(self.advance, state, features)
+            future, residual, operators = run(self.advance, state, features, change)
             bulk_state = self.advance_bulk(bulk_state, future[:, 2:], state[:, 2:], features,
                                            wave_residual=residual[:, 2:])
             forecast.append(self.decode(future, bulk_state))
@@ -177,11 +196,13 @@ class HistoryWaveGraph(WaveEnergyGraph):
                 vector_mask = self.wet[:, None].expand(len(state), 2, 2, -1, -1)
                 wave_mask = self.wet[:, None].expand(len(state), 3, 4, -1, -1)
                 future_mask = torch.cat((F.pad(vector_mask, (0, 0, 0, 0, 0, 2)), wave_mask), 1)
-                frames = torch.cat((frames[:, -3:], future[:, None]), 1)
-                masks = torch.cat((masks[:, -3:], future_mask[:, None]), 1)
-                currents.append(torch.cat((future[:, 1, :2], vector_mask[:, 1]), 1))
-                features = run(self.assimilate, features, frames, masks, moments, self.wet.expand_as(moments),
-                               residual, self.lag_inputs(currents), min(lead, 4))
+                frames = torch.cat((frames[:, 1 - raw_frames:], future[:, None]), 1)
+                masks = torch.cat((masks[:, 1 - raw_frames:], future_mask[:, None]), 1)
+                if self.current_lags:
+                    currents.append(torch.cat((future[:, 1, :2], vector_mask[:, 1]), 1))
+                features, bank, change = run(
+                    self.ingest, features, frames, masks, moments, self.wet.expand_as(moments),
+                    residual, self.lag_inputs(currents), lead, bank)
             state = future
 
         main = torch.stack(forecast, 1)

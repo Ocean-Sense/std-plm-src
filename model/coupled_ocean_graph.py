@@ -170,16 +170,20 @@ class CoupledOceanGraph(nn.Module):
         route = self.make_route(state, features, current, slice(2, None))
         return self.transport(route, state[:, 2:]), route
 
-    def advance(self, state, features):
+    def advance_current(self, state, features, carried, stress, current_change):
+        flow_context = torch.cat((features[:, 1], stress), dim=1)
+        flow_delta, flow_mix = self.flow_update(flow_context).float().split((2, 1), dim=1)
+        flow = torch.lerp(state[:, 1, :2], carried[:, 1, :2], flow_mix.sigmoid())
+        flow = flow + 0.15 * flow_delta.tanh()
+        return flow
+
+    def advance(self, state, features, current_change=None):
         route = self.make_route(state, features, state[:, 1, :2], slice(0, 2))
         carried = self.transport(route, state[:, :2])
         wind = carried[:, 0, :2] + 0.15 * self.wind_update(features[:, 0]).float().tanh()
         relative = wind - state[:, 1, :2] / 10
         stress = relative * relative.norm(dim=1, keepdim=True)
-        flow_context = torch.cat((features[:, 1], stress), dim=1)
-        flow_delta, flow_mix = self.flow_update(flow_context).float().split((2, 1), dim=1)
-        flow = torch.lerp(state[:, 1, :2], carried[:, 1, :2], flow_mix.sigmoid())
-        flow = flow + 0.15 * flow_delta.tanh()
+        flow = self.advance_current(state, features, carried, stress, current_change)
 
         # Use the mean current over the step to transport the wave state.
         transported, route = self.transport_waves(state, features, (state[:, 1, :2] + flow) / 2)

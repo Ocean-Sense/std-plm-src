@@ -20,12 +20,15 @@ from model.coupled_ocean_graph import CoupledOceanGraph
 from model.partition_wave_recurrence import PartitionWaveRecurrence
 from model.wave_energy_graph import WaveEnergyGraph
 from model.history_wave_graph import HistoryWaveGraph
+from model.full_history_graph import FullHistoryGraph
 from utils.ocean_experiment import FORECAST_METRICS, add_forecast_metrics, save_checkpoint, validation_score, write_json
 from utils.ocean_forecast_windows import ForecastWindows
 
 
 HISTORY_STAGE = "coupled-graph-history"
+FULL_HISTORY_STAGE = "coupled-graph-full-history"
 WAVE_ENERGY_STAGES = {
+    FULL_HISTORY_STAGE: dict(redistribute=True, update_direction=True),
     HISTORY_STAGE: dict(redistribute=True, update_direction=True),
     "coupled-graph-source": dict(redistribute=False, update_direction=False),
     "coupled-graph-transport": dict(redistribute=True, update_direction=False),
@@ -184,7 +187,10 @@ def run(args, device, rank=0, world_size=1):
     is_corrector = is_response or is_recurrence or args.stage == "pnp"
     if args.stage == "pnp" and args.pnp_source is None:
         raise ValueError("Supply --pnp-source pointing to the authors' PnP-Corrector checkout.")
-    if args.stage == HISTORY_STAGE:
+    uses_history = args.stage in (HISTORY_STAGE, FULL_HISTORY_STAGE)
+    if args.stage == FULL_HISTORY_STAGE:
+        model = FullHistoryGraph(ocean, coords, norms, len(leads), history_frames=meta["sample_len"])
+    elif args.stage == HISTORY_STAGE:
         model = HistoryWaveGraph(ocean, coords, norms, len(leads))
     elif wave_variant is not None:
         model = WaveEnergyGraph(ocean, coords, norms, len(leads), **wave_variant)
@@ -278,10 +284,13 @@ def run(args, device, rank=0, world_size=1):
                       partition_loss_weight=0.1, historical_loss_weight=0.05)
     if wave_variant is not None:
         config.update(wave_variant, wave_state_version=5, turn_loss_weight=turn_loss_weight)
-    if args.stage == HISTORY_STAGE:
+    if uses_history:
         config.update(wave_state_version=6, width=model.width, current_lags_hours=[3*t for t in model.current_lags],
                       route_loss_weight=0.05, supervised_pairs=model.supervised_pairs,
-                      high_sea_weight=1.5, squared_fraction=0.5, rolling_frames=4)
+                      high_sea_weight=1.5, squared_fraction=0.5, rolling_frames=model.window_frames)
+    if args.stage == FULL_HISTORY_STAGE:
+        config.update(wave_state_version=7, history_frames=meta["sample_len"], append_forecasts=True,
+                      rotation_prior=list(model.rotation_prior), current_change_weight=0.1)
     if distributed or args.checkpoint_steps:
         config.update(world_size=world_size, global_batch_size=world_size, checkpoint_steps=args.checkpoint_steps)
     if rank == 0 and not cfg_path.is_file():
@@ -333,13 +342,16 @@ def run(args, device, rank=0, world_size=1):
                     pred, waves, history_loss = outputs[:3]
                 partition_loss = model.partition_loss(waves, labels[0].to(device, non_blocking=True))
                 auxiliary = 0.1 * partition_loss / std[2] + 0.05 * history_loss
-                if args.stage == HISTORY_STAGE:
+                if uses_history:
                     auxiliary = auxiliary + config["route_loss_weight"] * outputs[3]
+                if args.stage == FULL_HISTORY_STAGE:
+                    change_loss = model.current_change_loss(pred, target, valid, *inputs[:2])
+                    auxiliary = auxiliary + config["current_change_weight"] * change_loss
                 if turn_loss_weight:
                     auxiliary = auxiliary + turn_loss_weight * model.turn_loss(pred, target, valid, *inputs[:2])
             else:
                 pred = forward(model, inputs, device)
-            if args.stage == HISTORY_STAGE:
+            if uses_history:
                 loss = history_forecast_loss(pred, target, valid, area, mean, std)
             else:
                 loss = modality_loss(pred, target, valid)
@@ -350,7 +362,9 @@ def run(args, device, rank=0, world_size=1):
             optimizer.step()
             total += loss.detach()
             if rank == 0 and ((epoch == 1 and step in (1, 10, 30)) or step % 200 == 0):
-                extra = f"route KL {float(outputs[3].detach()):.5f}, " if args.stage == HISTORY_STAGE else ""
+                extra = f"route KL {float(outputs[3].detach()):.5f}, " if uses_history else ""
+                if args.stage == FULL_HISTORY_STAGE:
+                    extra += f"current change {float(change_loss.detach()):.5f}, "
                 print(f"{args.stage} epoch {epoch} step {step}/{len(train)}, loss {float(loss):.5f}, "
                       f"{extra}elapsed {monotonic()-started:.1f}s", flush=True)
         if distributed:
