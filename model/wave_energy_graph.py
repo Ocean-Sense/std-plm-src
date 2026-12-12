@@ -159,9 +159,12 @@ class WaveEnergyGraph(CoupledOceanGraph):
         seed = torch.cat((seed, torch.zeros_like(seed_logit[:, 1:])), dim=1) * self.wet
         boundary = 0.2 * (boundary_logit - 5).sigmoid() * (self.wet & self.boundary)
         source_period = 0.2 + 1.6 * source_period.sigmoid()
-        previous_bearing = F.normalize(previous_wave[:, :, 2:4], dim=2, eps=1e-4)
-        boundary_bearing = torch.where(bearing.norm(dim=2, keepdim=True) > 0.1, bearing, previous_bearing)
-        boundary_bearing = F.normalize(boundary_bearing + 0.25 * boundary_bias.tanh(), dim=2, eps=1e-4)
+        # Scale directional moments by their energy and keep the boundary feedback bounded when bearings are missing.
+        carried_bearing = wave[:, :, 2:4] / torch.maximum(energy, boundary).clamp_min(1e-4)
+        previous_bearing = previous_wave[:, :, 2:4] / torch.maximum(previous_wave[:, :, :1], boundary).clamp_min(1e-4)
+        boundary_bearing = torch.where(carried_bearing.norm(dim=2, keepdim=True) > 0.1,
+                                      carried_bearing, previous_bearing) + 0.25 * boundary_bias.tanh()
+        boundary_bearing = boundary_bearing / boundary_bearing.norm(dim=2, keepdim=True).clamp_min(1.)
         seeded = torch.cat((seed, seed * source_period, seed * wind_from), dim=2)
         arriving = torch.cat((boundary, boundary * source_period, boundary * boundary_bearing), dim=2)
         return scale * wave + seeded + arriving, scale, (seed, boundary)

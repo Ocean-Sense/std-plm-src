@@ -6,6 +6,7 @@ from typing import NamedTuple
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from model.wave_partitions import decode_partitions
 
@@ -243,21 +244,33 @@ class CoupledOceanGraph(nn.Module):
                               10 * state[:, 0, :2]), dim=1)
         return ((physical - self.mean) / self.std) * self.wet
 
-    def forward(self, history, observed, partitions, *, train_aux=False, return_trace=False):
+    def history_step(self, features, frames, valid, bulk, bulk_valid):
+        previous, state = frames[:, -2], frames[:, -1]
+        carried = self.transport_history(previous, features, valid[:, -2, :, :1])
+        residual = (state - carried).masked_fill(~valid[:, -1], 0)
+        encoded = self.encode_window(frames, valid, bulk, bulk_valid)
+        return self.update_memory(encoded, features, state, residual, valid[:, -1])
+
+    def forward(self, history, observed, partitions, *, train_aux=False, return_trace=False, checkpoint_steps=False):
+        recompute = checkpoint_steps and torch.is_grad_enabled()
+
+        def step_forward(operation, *inputs):
+            if recompute:
+                return checkpoint(operation, *inputs, use_reentrant=False, preserve_rng_state=False)
+            return operation(*inputs)
+
         states, valid, bulk, bulk_valid = self.history_states(history, observed, partitions)
-        features = self.encode_window(states[:, :1], valid[:, :1], bulk[:, 0], bulk_valid[:, 0])
+        features = step_forward(self.encode_window, states[:, :1], valid[:, :1], bulk[:, 0], bulk_valid[:, 0])
         history_loss = states.new_zeros(())
         for step in range(1, states.shape[1]):
-            previous, state = states[:, step - 1], states[:, step]
             if train_aux and step == states.shape[1] - 1:
-                historical_prediction, _, _ = self.advance(previous, features)
+                historical_prediction, _, _ = step_forward(self.advance, states[:, step - 1], features)
+                state = states[:, step]
                 error = (historical_prediction - state).abs().masked_fill(~valid[:, step], 0)
                 history_loss = error.sum() / valid[:, step].sum().clamp_min(1)
-            carried = self.transport_history(previous, features, valid[:, step - 1, :, :1])
-            residual = (state - carried).masked_fill(~valid[:, step], 0)
             window = slice(max(0, step - 3), step + 1)
-            encoded = self.encode_window(states[:, window], valid[:, window], bulk[:, step], bulk_valid[:, step])
-            features = self.update_memory(encoded, features, state, residual, valid[:, step])
+            features = step_forward(self.history_step, features, states[:, window], valid[:, window],
+                                    bulk[:, step], bulk_valid[:, step])
         state = states[:, -1]
         observed_bulk = self.bulk_descriptors(bulk[:, -1])
         partition_bulk = self.bulk_descriptors(state[:, 2:].sum(1))
@@ -268,7 +281,7 @@ class CoupledOceanGraph(nn.Module):
         bulk_state = bulk_state + torch.cat((torch.zeros_like(bulk_state[:, :2]), no_bearing), dim=1) * self.wet
         forecasts, moments, trace = [], [], []
         for _ in range(self.leads):
-            next_state, residual, operators = self.advance(state, features)
+            next_state, residual, operators = step_forward(self.advance, state, features)
             bulk_state = self.advance_bulk(bulk_state, next_state[:, 2:], state[:, 2:], features,
                                            wave_residual=residual[:, 2:])
             features = self.update_memory(features, features, next_state, residual, valid[:, -1])

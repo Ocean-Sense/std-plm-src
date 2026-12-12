@@ -1,9 +1,9 @@
 """Train and compare joint ocean forecasts, coupled graphs and frozen-backbone correctors."""
 
 import argparse
-from collections import defaultdict
 import json
 import math
+import os
 from pathlib import Path
 import random
 from time import monotonic
@@ -11,13 +11,15 @@ from uuid import uuid4
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, RandomSampler
+from torch import distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DataLoader, DistributedSampler, RandomSampler
 
 from model.ocean_correctors import PartitionedAttention, PnPOceanCorrector, WindResponseCorrector
 from model.coupled_ocean_graph import CoupledOceanGraph
 from model.partition_wave_recurrence import PartitionWaveRecurrence
 from model.wave_energy_graph import WaveEnergyGraph
-from utils.ocean_experiment import add_forecast_metrics, save_checkpoint, validation_score, write_json
+from utils.ocean_experiment import FORECAST_METRICS, add_forecast_metrics, save_checkpoint, validation_score, write_json
 from utils.ocean_forecast_windows import ForecastWindows
 
 
@@ -90,12 +92,13 @@ def forward(model, inputs, device):
 def evaluate(model, loader, device, mean, std, area, cache=None):
     model.eval()
     leads = loader.dataset.predict_len
-    totals = defaultdict(lambda: torch.zeros(2, leads, device=device, dtype=torch.float64))
+    totals = torch.zeros(len(FORECAST_METRICS), 2, leads, device=device, dtype=torch.float64)
+    accumulators = dict(zip(FORECAST_METRICS, totals))
 
     def add(name, error, valid):
         weight = valid * area
-        totals[name][0] += (error * weight).sum((0, 2, 3), dtype=torch.float64)
-        totals[name][1] += weight.sum((0, 2, 3), dtype=torch.float64)
+        accumulators[name][0] += (error * weight).sum((0, 2, 3), dtype=torch.float64)
+        accumulators[name][1] += weight.sum((0, 2, 3), dtype=torch.float64)
 
     offset = 0
     for inputs, target, valid in loader:
@@ -105,10 +108,12 @@ def evaluate(model, loader, device, mean, std, area, cache=None):
         offset += len(pred)
         add_forecast_metrics(pred.movedim(2, -1), target.to(device).movedim(2, -1),
                              valid.to(device).movedim(2, -1), mean, std, add)
-    if offset != len(loader.dataset):
-        raise RuntimeError("Evaluation did not cover every window.")
+    if offset != len(loader.sampler):
+        raise RuntimeError("Evaluation did not cover every assigned window.")
+    if dist.is_initialized():
+        dist.all_reduce(totals)
     report = {}
-    for name, (error, count) in totals.items():
+    for name, (error, count) in accumulators.items():
         values = error / count.clamp_min(1)
         if name.endswith("rmse"):
             values = values.sqrt()
@@ -118,14 +123,14 @@ def evaluate(model, loader, device, mean, std, area, cache=None):
     return report
 
 
-def run(args):
+def run(args, device, rank=0, world_size=1):
+    distributed = world_size > 1
     meta = json.loads((args.training / "meta.json").read_text())
     offsets = meta["forecast_offsets"]
     if (meta["time_step"], meta["sample_len"], offsets, meta["n_features"]) != ("3h", 25, list(range(1, 9)), 8):
         raise ValueError("Expected the 25-frame, eight-field, three-hourly joint ocean experiment.")
     leads = [3 * n for n in offsets]
     splits = ("train", "val", "test")
-    device = torch.device(args.device)
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -188,7 +193,12 @@ def run(args):
         ds = ComparisonWindows(args.training, args.partitions, split, meta,
                                cache_dir if is_corrector else None, args.limit,
                                partition_targets=is_graph and split == "train")
-        sampler = RandomSampler(ds, generator=order) if shuffle else None
+        if distributed:
+            # Evaluation shards must not repeat the last window on an odd-length split.
+            sampler = (DistributedSampler(ds, num_replicas=world_size, rank=rank, seed=args.seed)
+                       if shuffle else range(rank, len(ds), world_size))
+        else:
+            sampler = RandomSampler(ds, generator=order) if shuffle else None
         return DataLoader(ds, batch_size=1, sampler=sampler, num_workers=args.workers,
                           persistent_workers=args.workers > 0, pin_memory=device.type == "cuda")
 
@@ -233,15 +243,17 @@ def run(args):
         config.update(node_patch=1, wave_state_version=3,
                       partition_loss_weight=0.1, historical_loss_weight=0.05)
     if wave_variant is not None:
-        config.update(wave_variant, wave_state_version=4, turn_loss_weight=turn_loss_weight)
-    if cfg_path.is_file():
-        saved = json.loads(cfg_path.read_text())
-        if any(k not in saved or saved[k] != v for k, v in config.items()):
-            raise ValueError(f"Experiment configuration differs from {cfg_path}.")
-        run_id = saved["run_id"]
-    else:
-        run_id = uuid4().hex
-        write_json(cfg_path, dict(**config, run_id=run_id))
+        config.update(wave_variant, wave_state_version=5, turn_loss_weight=turn_loss_weight)
+    if distributed or args.checkpoint_steps:
+        config.update(world_size=world_size, global_batch_size=world_size, checkpoint_steps=args.checkpoint_steps)
+    if rank == 0 and not cfg_path.is_file():
+        write_json(cfg_path, dict(**config, run_id=uuid4().hex))
+    if distributed:
+        dist.barrier(device_ids=[device.index] if device.type == "cuda" else None)
+    saved = json.loads(cfg_path.read_text())
+    if saved.get("world_size", 1) != world_size or any(saved.get(k) != v or k not in saved for k, v in config.items()):
+        raise ValueError(f"Experiment configuration differs from {cfg_path}.")
+    run_id = saved["run_id"]
     if (dest / "test_metrics.json").is_file():
         return
 
@@ -257,11 +269,21 @@ def run(args):
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         history, best = state["history"], state["best"]
-    print(f"{args.stage} on {device}, seed {args.seed}, {len(train.dataset)} train and {len(val.dataset)} validation windows", flush=True)
+    training_model = model
+    if distributed:
+        device_ids = [device.index] if device.type == "cuda" else None
+        training_model = DistributedDataParallel(model, device_ids=device_ids, broadcast_buffers=False)
+    if rank == 0:
+        print(f"{args.stage} on {device.type}, seed {args.seed}, {len(train.dataset)} train and "
+              f"{len(val.dataset)} validation windows, {world_size} rank(s), "
+              f"{len(train)} steps per epoch", flush=True)
     for epoch in range(len(history) + 1, args.epochs + 1):
         started = monotonic()
-        model.train()
-        order.manual_seed(args.seed + epoch)
+        training_model.train()
+        if distributed:
+            train.sampler.set_epoch(epoch)
+        else:
+            order.manual_seed(args.seed + epoch)
         total = torch.zeros((), device=device)
         for step, (inputs, target, valid, *labels) in enumerate(train, 1):
             optimizer.zero_grad(set_to_none=True)
@@ -269,7 +291,8 @@ def run(args):
             if is_graph:
                 inputs = tuple(x.to(device, non_blocking=True) for x in inputs)
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                    pred, waves, history_loss = model(*inputs, train_aux=True)
+                    pred, waves, history_loss = training_model(*inputs, train_aux=True,
+                                                               checkpoint_steps=args.checkpoint_steps)
                 partition_loss = model.partition_loss(waves, labels[0].to(device, non_blocking=True))
                 auxiliary = 0.1 * partition_loss / std[2] + 0.05 * history_loss
                 if turn_loss_weight:
@@ -283,28 +306,65 @@ def run(args):
             torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=True)
             optimizer.step()
             total += loss.detach()
-            if (epoch == 1 and step in (1, 10, 30)) or step % 200 == 0:
+            if rank == 0 and ((epoch == 1 and step in (1, 10, 30)) or step % 200 == 0):
                 print(f"{args.stage} epoch {epoch} step {step}/{len(train)}, loss {float(loss):.5f}, "
                       f"elapsed {monotonic()-started:.1f}s", flush=True)
+        if distributed:
+            dist.all_reduce(total)
         report = evaluate(model, val, device, mean, std, area)
         score = float(validation_score(report, norms[1], [leads.index(h) for h in (9, 18)]))
         if not math.isfinite(score):
             raise RuntimeError("Nonfinite validation score.")
-        history.append(dict(epoch=epoch, score=score, loss=float(total / len(train)),
+        history.append(dict(epoch=epoch, score=score, loss=float(total / (len(train) * world_size)),
                             elapsed_s=monotonic() - started, **report))
         if best is None or score < best["score"]:
             best = dict(run_id=run_id, epoch=epoch, score=score,
                         model={n: p.detach().cpu().clone() for n, p in model.state_dict().items()})
-        save_checkpoint(dest / "last.pth", dict(run_id=run_id, model=model.state_dict(),
-                                                optimizer=optimizer.state_dict(), history=history, best=best))
-        write_json(dest / "training_history.json", history)
-        print(f"{args.stage} epoch {epoch}, score {score:.6f}, elapsed {history[-1]['elapsed_s']:.1f}s", flush=True)
-    save_checkpoint(dest / "best.pth", best)
+        if rank == 0:
+            save_checkpoint(dest / "last.pth", dict(run_id=run_id, model=model.state_dict(),
+                                                    optimizer=optimizer.state_dict(), history=history, best=best))
+            write_json(dest / "training_history.json", history)
+            print(f"{args.stage} epoch {epoch}, score {score:.6f}, elapsed {history[-1]['elapsed_s']:.1f}s", flush=True)
+    if rank == 0:
+        save_checkpoint(dest / "best.pth", best)
     model.load_state_dict(best["model"])
     test = loader("test")
     report = evaluate(model, test, device, mean, std, area)
-    write_json(dest / "test_metrics.json", dict(stage=args.stage, epoch=best["epoch"], backbone=source,
-                                                test_windows=len(test.dataset), leads_hours=leads, **report))
+    if rank == 0:
+        write_json(dest / "test_metrics.json", dict(stage=args.stage, epoch=best["epoch"], backbone=source,
+                                                    test_windows=len(test.dataset), leads_hours=leads, **report))
+
+
+def launch(args):
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    device = torch.device(args.device)
+    graph_stage = args.stage == "coupled-graph" or args.stage in WAVE_ENERGY_STAGES
+    if (world_size > 1 or args.checkpoint_steps) and not graph_stage:
+        raise ValueError("Distributed training and step checkpointing support the coupled graph stages.")
+    if world_size > 1 and device.type not in ("cpu", "cuda"):
+        raise ValueError("Distributed graph training requires a CPU or CUDA device.")
+    if args.cuda_memory_gib is not None and device.type != "cuda":
+        raise ValueError("A CUDA memory limit requires a CUDA device.")
+    if device.type == "cuda":
+        index = int(os.environ["LOCAL_RANK"]) if world_size > 1 else (device.index or 0)
+        device = torch.device("cuda", index)
+        torch.cuda.set_device(device)
+        if args.cuda_memory_gib is not None:
+            capacity = torch.cuda.get_device_properties(device).total_memory
+            fraction = min(1., args.cuda_memory_gib * 1024**3 / capacity)
+            torch.cuda.set_per_process_memory_fraction(fraction, device)
+            print(f"rank {rank} on {device}: CUDA allocator cap {fraction * capacity / 1024**3:.2f} GiB", flush=True)
+    if world_size > 1:
+        dist.init_process_group(backend="nccl" if device.type == "cuda" else "gloo")
+    try:
+        run(args, device, rank, world_size)
+        if device.type == "cuda":
+            print(f"rank {rank} peak CUDA reserved: {torch.cuda.max_memory_reserved(device) / 1024**3:.2f} GiB",
+                  flush=True)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
@@ -320,8 +380,12 @@ if __name__ == "__main__":
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--checkpoint-steps", action="store_true", help="Recompute graph step activations in backward.")
+    parser.add_argument("--cuda-memory-gib", type=float, help="Cap the PyTorch CUDA allocator on each rank.")
     parser.add_argument("--limit", type=int, help="Use the first windows of each split for a separate smoke run.")
     args = parser.parse_args()
     if args.epochs < 1 or args.lr <= 0 or args.workers < 0 or (args.limit is not None and args.limit < 1):
         parser.error("Invalid training budget or loader configuration.")
-    run(args)
+    if args.cuda_memory_gib is not None and (not math.isfinite(args.cuda_memory_gib) or args.cuda_memory_gib <= 0):
+        parser.error("The per-rank CUDA memory limit must be positive and finite.")
+    launch(args)

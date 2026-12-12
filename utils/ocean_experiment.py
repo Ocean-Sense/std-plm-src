@@ -6,6 +6,10 @@ import numpy as np
 import torch
 
 
+FORECAST_METRICS = ("flow_vrmse", "wind_vrmse", "wave_height_rmse", "wave_period_rmse",
+                    "wave_direction_mae", "high_sea_rmse")
+
+
 def add_forecast_metrics(pred, target, valid, mean, std, add):
     """Accumulate the common physical metrics on tensors with channels last."""
     y, truth = pred * std + mean, target * std + mean

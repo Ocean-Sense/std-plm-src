@@ -65,6 +65,14 @@ bash scripts/run_ocean_corrector_comparison.sh "$(command -v python)" \
 
 总浪向从有效的起报观测出发，迁移和源汇引起的转角由各自的浪向一致性与可学习门控加权，残差转角限于每步 ±10°。完整模型以权重 0.1 加入转角损失，只使用两个端点方向都有效的连续帧。
 
+双卡数据并行每卡每步读取一个完整窗口，有效批量为 2。验证集和测试集按窗口拆分，汇总加权误差后再计算指标，检查点由主进程写入。设置 `GPU_IDS` 为两张卡的编号或 CUDA UUID，并按可用显存指定每卡的 `PER_GPU_GIB`。
+
+```bash
+CUDA_VISIBLE_DEVICES="$GPU_IDS" python -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m scripts.train_ocean_correctors coupled-graph-direction "$TRAINING" "$PARTITIONS" "$OUT" \
+  --checkpoint-steps --cuda-memory-gib "$PER_GPU_GIB"
+```
+
 ## 正式对照结果
 
 每格为 9 小时 / 18 小时。三组都使用上述数据，修正器共用同一份冻结的主干权重。结果来自单个种子，以海洋有效格点按纬度面积加权。

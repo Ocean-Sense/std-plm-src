@@ -116,6 +116,39 @@ class WaveEnergyGraphTest(unittest.TestCase):
         valid[:, 0, 3] = False
         self.assertEqual(model.turn_loss(forecast, target, valid, history, observed).item(), 0)
 
+    def test_step_checkpointing_preserves_forecasts_and_gradients(self):
+        torch.manual_seed(42)
+        rows, cols = 8, 10
+        model = self.make_graph(torch.ones(rows, cols, dtype=torch.bool))
+        history = torch.rand(1, 5, rows * cols, 8)
+        observed = torch.ones_like(history, dtype=torch.bool)
+        packed = torch.tensor([[200, 600, -9000], [130, 900, 2000], [70, 1100, 9000]], dtype=torch.int16)
+        packed = packed.expand(1, 5, rows, cols, 3, 3)
+
+        def forecast_and_gradients(checkpoint_steps):
+            model.zero_grad(set_to_none=True)
+            outputs = model(history, observed, packed, train_aux=True, checkpoint_steps=checkpoint_steps)
+            sum(value.square().mean() for value in outputs).backward()
+            return tuple(value.detach() for value in outputs), tuple(p.grad for p in model.parameters())
+
+        expected = forecast_and_gradients(False)
+        actual = forecast_and_gradients(True)
+        torch.testing.assert_close(actual, expected)
+
+    def test_missing_swell_bearings_keep_boundary_gradients_bounded(self):
+        torch.manual_seed(42)
+        rows, cols = 12, 14
+        model = self.make_graph(torch.ones(rows, cols, dtype=torch.bool))
+        history = torch.zeros(1, 5, rows * cols, 8)
+        history[..., 2], history[..., 4], history[..., 5], history[..., 6] = 4., 1., 8., 5.
+        observed = torch.ones_like(history, dtype=torch.bool)
+        packed = torch.tensor([[230, 700, 0], [180, 0, -32767], [0, 0, -32767]], dtype=torch.int16)
+        packed = packed.expand(1, 5, rows, cols, 3, 3)
+        _, moments, _ = model(history, observed, packed, train_aux=True, checkpoint_steps=True)
+        gradient, = torch.autograd.grad(moments[:, -1, 1:, 2:4].mean(), model.wave_update.bias)
+        self.assertTrue(gradient.isfinite().all())
+        self.assertLess(gradient.abs().max().item(), 1.)
+
     def test_eight_step_forecast_and_backward_for_each_variant(self):
         torch.manual_seed(42)
         rows, cols = 15, 18
