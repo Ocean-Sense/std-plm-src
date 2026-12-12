@@ -1,4 +1,4 @@
-"""Compare two postprocessors on the same frozen joint-attention forecast and ocean windows."""
+"""Train and compare joint ocean forecasts, coupled graphs and frozen-backbone correctors."""
 
 import argparse
 from collections import defaultdict
@@ -16,8 +16,16 @@ from torch.utils.data import DataLoader, RandomSampler
 from model.ocean_correctors import PartitionedAttention, PnPOceanCorrector, WindResponseCorrector
 from model.coupled_ocean_graph import CoupledOceanGraph
 from model.partition_wave_recurrence import PartitionWaveRecurrence
+from model.wave_energy_graph import WaveEnergyGraph
 from utils.ocean_experiment import add_forecast_metrics, save_checkpoint, validation_score, write_json
 from utils.ocean_forecast_windows import ForecastWindows
+
+
+WAVE_ENERGY_STAGES = {
+    "coupled-graph-source": dict(redistribute=False, update_direction=False),
+    "coupled-graph-transport": dict(redistribute=True, update_direction=False),
+    "coupled-graph-direction": dict(redistribute=True, update_direction=True),
+}
 
 
 class ComparisonWindows(ForecastWindows):
@@ -133,11 +141,15 @@ def run(args):
     attention_dir = args.output / "attention"
     is_response = args.stage in ("response", "response-current-lead")
     is_recurrence = args.stage in ("wave-upstream", "wave-in-place")
-    is_graph = args.stage == "coupled-graph"
+    wave_variant = WAVE_ENERGY_STAGES.get(args.stage)
+    is_graph = args.stage == "coupled-graph" or wave_variant is not None
+    turn_loss_weight = 0.1 if wave_variant and wave_variant["update_direction"] else 0.
     is_corrector = is_response or is_recurrence or args.stage == "pnp"
     if args.stage == "pnp" and args.pnp_source is None:
         raise ValueError("Supply --pnp-source pointing to the authors' PnP-Corrector checkout.")
-    if is_graph:
+    if wave_variant is not None:
+        model = WaveEnergyGraph(ocean, coords, norms, len(leads), **wave_variant)
+    elif is_graph:
         model = CoupledOceanGraph(ocean, coords, norms, len(leads))
     elif is_response:
         model = WindResponseCorrector(ocean, len(leads), current_lead_only=args.stage == "response-current-lead")
@@ -220,6 +232,8 @@ def run(args):
     if is_graph:
         config.update(node_patch=1, wave_state_version=3,
                       partition_loss_weight=0.1, historical_loss_weight=0.05)
+    if wave_variant is not None:
+        config.update(wave_variant, wave_state_version=4, turn_loss_weight=turn_loss_weight)
     if cfg_path.is_file():
         saved = json.loads(cfg_path.read_text())
         if any(k not in saved or saved[k] != v for k, v in config.items()):
@@ -251,15 +265,18 @@ def run(args):
         total = torch.zeros((), device=device)
         for step, (inputs, target, valid, *labels) in enumerate(train, 1):
             optimizer.zero_grad(set_to_none=True)
+            target, valid = target.to(device), valid.to(device)
             if is_graph:
+                inputs = tuple(x.to(device, non_blocking=True) for x in inputs)
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                    pred, waves, history_loss = model(*(x.to(device, non_blocking=True) for x in inputs),
-                                                      train_aux=True)
+                    pred, waves, history_loss = model(*inputs, train_aux=True)
                 partition_loss = model.partition_loss(waves, labels[0].to(device, non_blocking=True))
                 auxiliary = 0.1 * partition_loss / std[2] + 0.05 * history_loss
+                if turn_loss_weight:
+                    auxiliary = auxiliary + turn_loss_weight * model.turn_loss(pred, target, valid, *inputs[:2])
             else:
                 pred = forward(model, inputs, device)
-            loss = modality_loss(pred, target.to(device), valid.to(device))
+            loss = modality_loss(pred, target, valid)
             if is_graph:
                 loss = loss + auxiliary
             loss.backward()
@@ -293,7 +310,8 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("attention", "cache", "response", "response-current-lead",
-                                          "pnp", "wave-upstream", "wave-in-place", "coupled-graph"))
+                                          "pnp", "wave-upstream", "wave-in-place", "coupled-graph",
+                                          *WAVE_ENERGY_STAGES))
     for name in ("training", "partitions", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--pnp-source", type=Path)
