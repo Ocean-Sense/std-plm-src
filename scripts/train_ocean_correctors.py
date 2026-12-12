@@ -19,11 +19,14 @@ from model.ocean_correctors import PartitionedAttention, PnPOceanCorrector, Wind
 from model.coupled_ocean_graph import CoupledOceanGraph
 from model.partition_wave_recurrence import PartitionWaveRecurrence
 from model.wave_energy_graph import WaveEnergyGraph
+from model.history_wave_graph import HistoryWaveGraph
 from utils.ocean_experiment import FORECAST_METRICS, add_forecast_metrics, save_checkpoint, validation_score, write_json
 from utils.ocean_forecast_windows import ForecastWindows
 
 
+HISTORY_STAGE = "coupled-graph-history"
 WAVE_ENERGY_STAGES = {
+    HISTORY_STAGE: dict(redistribute=True, update_direction=True),
     "coupled-graph-source": dict(redistribute=False, update_direction=False),
     "coupled-graph-transport": dict(redistribute=True, update_direction=False),
     "coupled-graph-direction": dict(redistribute=True, update_direction=True),
@@ -69,6 +72,35 @@ class ComparisonWindows(ForecastWindows):
         if self.partition_targets:
             return (*sample, torch.from_numpy(self.partitions[start + self.forecast]))
         return sample
+
+
+def history_forecast_loss(pred, target, valid, area, mean, std):
+    """Physical vector and circular errors with the same grouping as validation."""
+    def average(error, mask, extra=1.):
+        weights = mask * area * extra
+        return (error.masked_fill(~mask, 0) * weights).sum() / weights.sum().clamp_min(1e-6)
+
+    def mixed(error):
+        return 0.5 * (error.abs() + error.square())
+
+    delta = (pred.float() - target).masked_fill(~valid, 0)
+    def vector(channels):
+        scale = std[channels]
+        error = (delta[:, :, channels] * scale[:, None, None]).norm(dim=2) / scale.norm().clamp_min(1e-6)
+        return average(mixed(error), valid[:, :, channels].all(2))
+
+    high = target[:, :, 2] * std[2] + mean[2] >= 4
+    height = average(mixed(delta[:, :, 2]), valid[:, :, 2], 1 + 0.5 * high)
+    period = average(mixed(delta[:, :, 5]), valid[:, :, 5])
+    def direction(x):
+        raw = x[:, :, 3:5] * std[3:5, None, None] + mean[3:5, None, None]
+        return torch.nn.functional.normalize(raw, dim=2, eps=1e-4)
+
+    # Chord distance avoids undefined atan2 gradients at zero-length forecasts.
+    chord = (direction(pred.float()) - direction(target)).norm(dim=2)
+    bearing = average(chord / (2 * math.sin(math.pi / 8)), valid[:, :, 3:5].all(2))
+    wave = 0.6 * height + 0.2 * period + 0.2 * bearing
+    return (vector(slice(0, 2)) + wave + vector(slice(6, 8))) / 3
 
 
 def modality_loss(pred, target, valid):
@@ -152,7 +184,9 @@ def run(args, device, rank=0, world_size=1):
     is_corrector = is_response or is_recurrence or args.stage == "pnp"
     if args.stage == "pnp" and args.pnp_source is None:
         raise ValueError("Supply --pnp-source pointing to the authors' PnP-Corrector checkout.")
-    if wave_variant is not None:
+    if args.stage == HISTORY_STAGE:
+        model = HistoryWaveGraph(ocean, coords, norms, len(leads))
+    elif wave_variant is not None:
         model = WaveEnergyGraph(ocean, coords, norms, len(leads), **wave_variant)
     elif is_graph:
         model = CoupledOceanGraph(ocean, coords, norms, len(leads))
@@ -244,6 +278,10 @@ def run(args, device, rank=0, world_size=1):
                       partition_loss_weight=0.1, historical_loss_weight=0.05)
     if wave_variant is not None:
         config.update(wave_variant, wave_state_version=5, turn_loss_weight=turn_loss_weight)
+    if args.stage == HISTORY_STAGE:
+        config.update(wave_state_version=6, width=model.width, current_lags_hours=[3*t for t in model.current_lags],
+                      route_loss_weight=0.05, supervised_pairs=model.supervised_pairs,
+                      high_sea_weight=1.5, squared_fraction=0.5, rolling_frames=4)
     if distributed or args.checkpoint_steps:
         config.update(world_size=world_size, global_batch_size=world_size, checkpoint_steps=args.checkpoint_steps)
     if rank == 0 and not cfg_path.is_file():
@@ -291,15 +329,20 @@ def run(args, device, rank=0, world_size=1):
             if is_graph:
                 inputs = tuple(x.to(device, non_blocking=True) for x in inputs)
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                    pred, waves, history_loss = training_model(*inputs, train_aux=True,
-                                                               checkpoint_steps=args.checkpoint_steps)
+                    outputs = training_model(*inputs, train_aux=True, checkpoint_steps=args.checkpoint_steps)
+                    pred, waves, history_loss = outputs[:3]
                 partition_loss = model.partition_loss(waves, labels[0].to(device, non_blocking=True))
                 auxiliary = 0.1 * partition_loss / std[2] + 0.05 * history_loss
+                if args.stage == HISTORY_STAGE:
+                    auxiliary = auxiliary + config["route_loss_weight"] * outputs[3]
                 if turn_loss_weight:
                     auxiliary = auxiliary + turn_loss_weight * model.turn_loss(pred, target, valid, *inputs[:2])
             else:
                 pred = forward(model, inputs, device)
-            loss = modality_loss(pred, target, valid)
+            if args.stage == HISTORY_STAGE:
+                loss = history_forecast_loss(pred, target, valid, area, mean, std)
+            else:
+                loss = modality_loss(pred, target, valid)
             if is_graph:
                 loss = loss + auxiliary
             loss.backward()
@@ -307,8 +350,9 @@ def run(args, device, rank=0, world_size=1):
             optimizer.step()
             total += loss.detach()
             if rank == 0 and ((epoch == 1 and step in (1, 10, 30)) or step % 200 == 0):
+                extra = f"route KL {float(outputs[3].detach()):.5f}, " if args.stage == HISTORY_STAGE else ""
                 print(f"{args.stage} epoch {epoch} step {step}/{len(train)}, loss {float(loss):.5f}, "
-                      f"elapsed {monotonic()-started:.1f}s", flush=True)
+                      f"{extra}elapsed {monotonic()-started:.1f}s", flush=True)
         if distributed:
             dist.all_reduce(total)
         report = evaluate(model, val, device, mean, std, area)

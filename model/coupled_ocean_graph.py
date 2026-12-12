@@ -251,6 +251,15 @@ class CoupledOceanGraph(nn.Module):
         encoded = self.encode_window(frames, valid, bulk, bulk_valid)
         return self.update_memory(encoded, features, state, residual, valid[:, -1])
 
+    def initial_bulk(self, state, bulk, bulk_valid):
+        observed_bulk = self.bulk_descriptors(bulk[:, -1])
+        partition_bulk = self.bulk_descriptors(state[:, 2:].sum(1))
+        has_bearing = bulk_valid[:, -1, 2:].all(1, keepdim=True) & (bulk[:, -1, :1] > 0)
+        bulk_state = torch.where(torch.cat((bulk_valid[:, -1, 1:2], has_bearing.expand(-1, 2, -1, -1)), dim=1),
+                                 observed_bulk, partition_bulk)
+        no_bearing = bulk_state[:, 1:].square().sum(1, keepdim=True) < 1e-6
+        return bulk_state + torch.cat((torch.zeros_like(bulk_state[:, :2]), no_bearing), dim=1) * self.wet
+
     def forward(self, history, observed, partitions, *, train_aux=False, return_trace=False, checkpoint_steps=False):
         recompute = checkpoint_steps and torch.is_grad_enabled()
 
@@ -272,13 +281,7 @@ class CoupledOceanGraph(nn.Module):
             features = step_forward(self.history_step, features, states[:, window], valid[:, window],
                                     bulk[:, step], bulk_valid[:, step])
         state = states[:, -1]
-        observed_bulk = self.bulk_descriptors(bulk[:, -1])
-        partition_bulk = self.bulk_descriptors(state[:, 2:].sum(1))
-        has_bearing = bulk_valid[:, -1, 2:].all(1, keepdim=True) & (bulk[:, -1, :1] > 0)
-        bulk_state = torch.where(torch.cat((bulk_valid[:, -1, 1:2], has_bearing.expand(-1, 2, -1, -1)), dim=1),
-                                 observed_bulk, partition_bulk)
-        no_bearing = bulk_state[:, 1:].square().sum(1, keepdim=True) < 1e-6
-        bulk_state = bulk_state + torch.cat((torch.zeros_like(bulk_state[:, :2]), no_bearing), dim=1) * self.wet
+        bulk_state = self.initial_bulk(state, bulk, bulk_valid)
         forecasts, moments, trace = [], [], []
         for _ in range(self.leads):
             next_state, residual, operators = step_forward(self.advance, state, features)

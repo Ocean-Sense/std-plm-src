@@ -70,7 +70,7 @@ class WaveEnergyGraph(CoupledOceanGraph):
         blocked = F.grid_sample(land, trace, mode="nearest", align_corners=True)
         return blocked.reshape(batch, partitions, rows, cols, candidates, -1).bool().any(-1)
 
-    def make_distribution(self, wave, features, current):
+    def make_distribution(self, wave, features, current, *, vectors=None, return_candidates=False):
         batch, partitions, _, rows, cols = wave.shape
         flat = features.flatten(0, 1)
         period = (10 * wave[:, :, 1] / wave[:, :, 0].clamp_min(1e-5)).clamp(2, 18)
@@ -102,9 +102,18 @@ class WaveEnergyGraph(CoupledOceanGraph):
         keys = keys.reshape(batch * partitions, 4, rows, cols, -1)
         logits = (self.query(flat).float().unsqueeze(-1) * keys).sum(1) / 2
         logits = logits + F.pad(self.stay(flat).float().movedim(1, -1), (0, moves.shape[-2] - 1))
-        probabilities = logits.reshape_as(legal).masked_fill(~legal, -torch.inf).softmax(-1)
+        logits = logits.reshape_as(legal)
+        if vectors is not None:
+            logits = logits + self.edge_context(features, vectors, samples)
+        probabilities = logits.masked_fill(~legal, -torch.inf).softmax(-1)
         weights = fractions / support.clamp_min(1e-6) * probabilities.unsqueeze(-1)
-        return WaveDistribution(indices.flatten(-2), weights.flatten(-2), exits.flatten(-2))
+        route = WaveDistribution(indices.flatten(-2), weights.flatten(-2), exits.flatten(-2))
+        if return_candidates:
+            return route, (destination.detach(), legal, logits)
+        return route
+
+    def edge_context(self, features, vectors, samples):
+        raise NotImplementedError("This variant only accepts wave node features.")
 
     def transport(self, route, state):
         if not isinstance(route, WaveDistribution):
