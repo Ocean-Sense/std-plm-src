@@ -21,12 +21,14 @@ from model.partition_wave_recurrence import PartitionWaveRecurrence
 from model.wave_energy_graph import WaveEnergyGraph
 from model.history_wave_graph import HistoryWaveGraph
 from model.full_history_graph import FullHistoryGraph
+from model.phase_graph import PhaseGraph
 from utils.ocean_experiment import FORECAST_METRICS, add_forecast_metrics, save_checkpoint, validation_score, write_json
 from utils.ocean_forecast_windows import ForecastWindows
 
 
 HISTORY_STAGE = "coupled-graph-history"
 FULL_HISTORY_STAGE = "coupled-graph-full-history"
+PHASE_STAGE = "coupled-graph-phase"
 WAVE_ENERGY_STAGES = {
     FULL_HISTORY_STAGE: dict(redistribute=True, update_direction=True),
     HISTORY_STAGE: dict(redistribute=True, update_direction=True),
@@ -158,6 +160,19 @@ def evaluate(model, loader, device, mean, std, area, cache=None):
     return report
 
 
+def load_phase_backbone(base, checkpoint, common):
+    config = json.loads((checkpoint.parent / "config.json").read_text())
+    if (config.get("stage") != FULL_HISTORY_STAGE or config.get("wave_state_version") != 7
+            or any(config[k] != common[k] for k in ("training", "partitions", "leads_hours"))):
+        raise ValueError("The phase graph requires the matching full-history grid and partition inputs.")
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    best = state.get("best", state)
+    if best["run_id"] != config["run_id"]:
+        raise ValueError("Full-history checkpoint and configuration belong to different runs.")
+    base.load_state_dict(best["model"])
+    return dict(run_id=best["run_id"], epoch=best["epoch"], stage=FULL_HISTORY_STAGE)
+
+
 def run(args, device, rank=0, world_size=1):
     distributed = world_size > 1
     meta = json.loads((args.training / "meta.json").read_text())
@@ -182,13 +197,20 @@ def run(args, device, rank=0, world_size=1):
     is_response = args.stage in ("response", "response-current-lead")
     is_recurrence = args.stage in ("wave-upstream", "wave-in-place")
     wave_variant = WAVE_ENERGY_STAGES.get(args.stage)
+    is_phase = args.stage == PHASE_STAGE
     is_graph = args.stage == "coupled-graph" or wave_variant is not None
     turn_loss_weight = 0.1 if wave_variant and wave_variant["update_direction"] else 0.
     is_corrector = is_response or is_recurrence or args.stage == "pnp"
     if args.stage == "pnp" and args.pnp_source is None:
         raise ValueError("Supply --pnp-source pointing to the authors' PnP-Corrector checkout.")
     uses_history = args.stage in (HISTORY_STAGE, FULL_HISTORY_STAGE)
-    if args.stage == FULL_HISTORY_STAGE:
+    source = None
+    if is_phase:
+        base = FullHistoryGraph(ocean, coords, norms, len(leads), history_frames=meta["sample_len"])
+        path = args.history_checkpoint or args.output / FULL_HISTORY_STAGE / "best.pth"
+        source = load_phase_backbone(base, path, common)
+        model = PhaseGraph(base, coords, history_frames=meta["sample_len"])
+    elif args.stage == FULL_HISTORY_STAGE:
         model = FullHistoryGraph(ocean, coords, norms, len(leads), history_frames=meta["sample_len"])
     elif args.stage == HISTORY_STAGE:
         model = HistoryWaveGraph(ocean, coords, norms, len(leads))
@@ -206,7 +228,6 @@ def run(args, device, rank=0, world_size=1):
     else:
         model = PartitionedAttention(ocean, norms, meta["sample_len"], len(leads))
     model.to(device)
-    source = None
     if is_corrector or args.stage == "cache":
         cfg = json.loads((attention_dir / "config.json").read_text())
         if any(cfg[k] != v for k, v in common.items()):
@@ -232,7 +253,7 @@ def run(args, device, rank=0, world_size=1):
     def loader(split, shuffle=False):
         ds = ComparisonWindows(args.training, args.partitions, split, meta,
                                cache_dir if is_corrector else None, args.limit,
-                               partition_targets=is_graph and split == "train")
+                               partition_targets=(is_graph or is_phase) and split == "train")
         if distributed:
             # Evaluation shards must not repeat the last window on an odd-length split.
             sampler = (DistributedSampler(ds, num_replicas=world_size, rank=rank, seed=args.seed)
@@ -291,6 +312,9 @@ def run(args, device, rank=0, world_size=1):
     if args.stage == FULL_HISTORY_STAGE:
         config.update(wave_state_version=7, history_frames=meta["sample_len"], append_forecasts=True,
                       rotation_prior=list(model.rotation_prior), current_change_weight=0.1)
+    if is_phase:
+        config.update(wave_state_version=8, history_frames=meta["sample_len"], frozen_backbone=True,
+                      **model.loss_settings)
     if distributed or args.checkpoint_steps:
         config.update(world_size=world_size, global_batch_size=world_size, checkpoint_steps=args.checkpoint_steps)
     if rank == 0 and not cfg_path.is_file():
@@ -335,13 +359,23 @@ def run(args, device, rank=0, world_size=1):
         for step, (inputs, target, valid, *labels) in enumerate(train, 1):
             optimizer.zero_grad(set_to_none=True)
             target, valid = target.to(device), valid.to(device)
-            if is_graph:
+            if is_phase or is_graph:
                 inputs = tuple(x.to(device, non_blocking=True) for x in inputs)
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     outputs = training_model(*inputs, train_aux=True, checkpoint_steps=args.checkpoint_steps)
-                    pred, waves, history_loss = outputs[:3]
-                partition_loss = model.partition_loss(waves, labels[0].to(device, non_blocking=True))
-                auxiliary = 0.1 * partition_loss / std[2] + 0.05 * history_loss
+                packed = labels[0].to(device, non_blocking=True)
+                pred = outputs[0]
+            else:
+                pred = forward(model, inputs, device)
+            if is_phase:
+                loss = model.objective(outputs, target, valid, *inputs[:2], packed)
+            elif uses_history:
+                loss = history_forecast_loss(pred, target, valid, area, mean, std)
+            else:
+                loss = modality_loss(pred, target, valid)
+            if is_graph:
+                partition_loss = model.partition_loss(outputs[1], packed)
+                auxiliary = 0.1 * partition_loss / std[2] + 0.05 * outputs[2]
                 if uses_history:
                     auxiliary = auxiliary + config["route_loss_weight"] * outputs[3]
                 if args.stage == FULL_HISTORY_STAGE:
@@ -349,13 +383,6 @@ def run(args, device, rank=0, world_size=1):
                     auxiliary = auxiliary + config["current_change_weight"] * change_loss
                 if turn_loss_weight:
                     auxiliary = auxiliary + turn_loss_weight * model.turn_loss(pred, target, valid, *inputs[:2])
-            else:
-                pred = forward(model, inputs, device)
-            if uses_history:
-                loss = history_forecast_loss(pred, target, valid, area, mean, std)
-            else:
-                loss = modality_loss(pred, target, valid)
-            if is_graph:
                 loss = loss + auxiliary
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=True)
@@ -397,7 +424,7 @@ def launch(args):
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     device = torch.device(args.device)
-    graph_stage = args.stage == "coupled-graph" or args.stage in WAVE_ENERGY_STAGES
+    graph_stage = args.stage in ("coupled-graph", PHASE_STAGE) or args.stage in WAVE_ENERGY_STAGES
     if (world_size > 1 or args.checkpoint_steps) and not graph_stage:
         raise ValueError("Distributed training and step checkpointing support the coupled graph stages.")
     if world_size > 1 and device.type not in ("cpu", "cuda"):
@@ -428,11 +455,13 @@ def launch(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("attention", "cache", "response", "response-current-lead",
-                                          "pnp", "wave-upstream", "wave-in-place", "coupled-graph",
+                                          "pnp", "wave-upstream", "wave-in-place", "coupled-graph", PHASE_STAGE,
                                           *WAVE_ENERGY_STAGES))
     for name in ("training", "partitions", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--pnp-source", type=Path)
+    parser.add_argument("--history-checkpoint", type=Path,
+                        help="Frozen full-history best.pth or embedded best from last.pth for the phase graph.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--lr", type=float, default=1e-4)
