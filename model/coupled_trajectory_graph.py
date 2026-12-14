@@ -132,16 +132,24 @@ class CoupledTrajectoryGraph(nn.Module):
         valid = valid & self.wet.unsqueeze(-2)
         return tuple(a.permute(0, 4, 1, 2, 3, 5).contiguous() for a in (states.masked_fill(~valid, 0), valid))
 
-    def paths(self, x, valid, diff):
+    def paths(self, x, valid, diff, first=0, current=None):
         """Compose the 24 learned backward maps, without using forecast labels."""
         b, k, t, h, w, _ = x.shape
-        kind = self.kind[self.kinds][None, :, None, None, None].expand(b, k, t-1, h, w, -1)
+        kind = self.kind[self.kinds[first:first+k]][None, :, None, None, None].expand(b, k, t-1, h, w, -1)
         inp = torch.cat((x[:, :, 1:], diff, valid[:, :, 1:], kind), -1)
         residual = self.motion(inp).float().tanh() * (3 * self.pixel)
-        flow = x[:, 1:2, 1:, ..., :2] * .4
-        wave = x[:, 2:, 1:]
-        upstream = wave[..., 2:] * wave[..., 1:2] * (6 * 9.81 / (4 * math.pi)) - flow
-        prior = torch.cat((-x[:, :1, 1:, ..., :2] * 5, -flow, upstream), 1) * self.drift
+        flow = (x[:, 1:2] if current is None else current)[:, :, 1:, ..., :2] * .4
+        # A node chunk still uses the same observed flow and global field identities.
+        velocity = []
+        for j in range(k):
+            field = x[:, j:j+1, 1:]
+            if first+j == 0:
+                velocity.append(-field[..., :2] * 5)
+            elif first+j == 1:
+                velocity.append(-flow)
+            else:
+                velocity.append(field[..., 2:] * field[..., 1:2] * (6 * 9.81 / (4 * math.pi)) - flow)
+        prior = torch.cat(velocity, 1) * self.drift
         offset = (prior + residual) * self.wet
         pos = self.grid.expand(b, k, h, w, 2)
         live = self.wet.expand(b, k, h, w, 1)
@@ -155,12 +163,12 @@ class CoupledTrajectoryGraph(nn.Module):
             supports.append(live)
         return self.grid + offset, torch.stack(positions[::-1], 2), torch.stack(supports[::-1], 2)
 
-    def memory(self, x, valid):
+    def memory(self, x, valid, first=0, current=None):
         # Local changes and one-step transport residuals are different features.
         b, k, t, h, w, _ = x.shape
         paired = valid[:, :, 1:] & valid[:, :, :-1]
         diff = x.diff(dim=2).masked_fill(~paired, 0)
-        one, path, live = self.paths(x, valid, diff)
+        one, path, live = self.paths(x, valid, diff, first, current)
         moved, support = masked_sample(x[:, :, :-1], valid[:, :, :-1], one)
         innovation = (x[:, :, 1:] - moved).masked_fill(~(support & valid[:, :, 1:]), 0)
         traced, available = masked_sample(x, valid, path)
@@ -171,7 +179,7 @@ class CoupledTrajectoryGraph(nn.Module):
                           traced.masked_fill(~available, 0), valid, available,
                           torch.cat((zero, paired), 2)), -1)
         token = self.encode(data)
-        tag = self.kind[self.kinds][None, :, None, None, None] + self.lag[None, None, :, None, None]
+        tag = self.kind[self.kinds[first:first+k]][None, :, None, None, None] + self.lag[None, None, :, None, None]
         token = (token + tag.to(token.dtype)).permute(0, 3, 4, 1, 2, 5)
         latest = token[..., -1:, :].expand(-1, -1, -1, -1, self.leads, -1)
         leads = self.lead.expand(b, h, w, k, -1, -1)
