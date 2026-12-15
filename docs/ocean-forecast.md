@@ -18,6 +18,33 @@
 
 正式实验使用过去 72 小时的 25 帧，一次预报未来 3、6、9、12、15、18、21、24 小时。每 9 小时起报一次，沿用已有窗口索引和训练集归一化参数。
 
+## 多尺度 CTGNet
+
+`multiscale-trajectory` 从头训练，沿用 25 帧历史、8 个预报时效和固定切分。隐藏宽度为 64，共 4 层，含 74,896 个可训练参数。模型保留原网格的状态与输出。区域分支在 4 倍和 16 倍尺度分别保留变量与时效索引。每次图更新融合原地、细尺度上游、中尺度和大尺度四条路径，并对风、流和总浪能量施加沿路径对齐的变化量损失。三个分区浪使用独立辅助监督。
+
+从 [ModelScope 数据集](https://modelscope.cn/datasets/justimaginary/WNP-Wind-Wave-Current-3H) 下载数据。将 `TRAINING` 指向数据文件目录，将 `PARTITIONS` 指向其中的 `partitions.npy`。示例中的设备编号按运行环境设置。
+
+```bash
+TRAINING=/path/to/WNP-Wind-Wave-Current-3H
+PARTITIONS="$TRAINING/partitions.npy"
+OUT="$PWD/runs/ctgnet"
+GPU_IDS=0,1
+
+CUDA_VISIBLE_DEVICES="$GPU_IDS" python -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m scripts.train_ocean_correctors multiscale-trajectory "$TRAINING" "$PARTITIONS" "$OUT" \
+  --epochs 40 --seed 42 --lr 0.0003 --workers 2 --checkpoint-steps --cuda-memory-gib 10
+```
+
+使用验证集 9 小时和 18 小时综合评分选优，输出保存在 `$OUT/multiscale-trajectory/`。单种子实验的最佳权重在第 37 轮。所用双卡配置每卡 PyTorch 峰值预留显存为 6.93 GiB。
+
+以下为同一批 363 个测试窗口上的 9 小时 / 18 小时误差。
+
+| 模型 | 波高 RMSE（m） | 浪向 MAE（°） | 浪周期 RMSE（s） | 风矢量 RMSE（m/s） | 流矢量 RMSE（m/s） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 多尺度 CTGNet | 0.195 / 0.298 | 6.70 / 11.27 | 0.433 / 0.601 | 2.498 / 3.319 | 0.0786 / 0.1102 |
+| 上一版 CTGNet | 0.206 / 0.331 | 7.13 / 12.58 | 0.446 / 0.636 | 2.705 / 3.797 | 0.0833 / 0.1177 |
+| attention＋DSLCast | 0.223 / 0.343 | 7.82 / 13.74 | 0.473 / 0.660 | 2.684 / 3.603 | 0.0792 / 0.1175 |
+
 ## 运行三组对照
 
 `PNP_SOURCE` 指向单独下载的 [PnP-Corrector 作者仓库](https://github.com/Alexander-wu/PnP-Corrector)。正式对照使用提交 `70e63ba20a6a9d19addb792de73d7cccb9975e98` 中的 `correction_agent_more_spheres/networks/DSLCast_coupler.py`。修正器权重在本项目数据上训练。
