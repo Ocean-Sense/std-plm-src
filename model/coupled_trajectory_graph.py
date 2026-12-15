@@ -287,4 +287,3 @@ class CoupledTrajectoryGraph(nn.Module):
         joint = cost[..., 0] + torch.minimum(cost[..., 1:].sum(-1), other[..., 1:].sum(-1))
         auxiliary = (joint * self.area).sum() / (known.sum((-2, -1)) * self.area).sum().clamp_min(1.)
         return main + .2 * trajectory + .1 * auxiliary
-

@@ -208,4 +208,3 @@ class MultiscaleTrajectoryGraph(CoupledTrajectoryGraph):
         main = super().objective(outputs[:2], target, valid, history, observed, packed)
         aligned = self.aligned_loss(outputs[0], target, valid, history, observed, outputs[2])
         return main + self.aligned_weight * aligned
-
